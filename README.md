@@ -200,12 +200,29 @@ overlay win and tables merge recursively. `merge_all` folds a list of documents
 in order.
 
 ```gleam
-let assert Ok(base) =
-  tomlet.parse("[sun]\ntemp = \"hot\"\nradius = \"really big\"\n")
-let assert Ok(over) = tomlet.parse("[sun]\ntemp = \"cool\"\n")
-let assert Ok(doc) = tomlet.merge_all([base, over])
-tomlet.to_string(doc)
-// -> "[sun]\ntemp = \"cool\"\nradius = \"really big\"\n"
+let base_source =
+  "
+# the user's favorite snack
+snack = \"tomato\"  # raw, with salt
+"
+let over_source = "snack = \"tomato sandwich\"\n"
+
+case tomlet.parse(base_source) {
+  Ok(base) ->
+    case tomlet.parse(over_source) {
+      Ok(over) ->
+        case tomlet.merge_all([base, over]) {
+          Ok(doc) -> tomlet.to_string(doc)
+          // -> "
+          // # the user's favorite snack
+          // snack = \"tomato sandwich\"  # raw, with salt
+          // "
+          Error(error) -> handle_merge_error(error)
+        }
+      Error(error) -> handle_parse_error(error)
+    }
+  Error(error) -> handle_parse_error(error)
+}
 ```
 
 The result keeps the base document's formatting. Overridden values are replaced

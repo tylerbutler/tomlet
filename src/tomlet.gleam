@@ -2630,7 +2630,7 @@ fn append_to_section(
       }
     })
   case rest, body {
-    [], _ | _, [] -> list.flatten([section, [new_entry], rest])
+    [], _ -> list.flatten([section, [new_entry], rest])
     _, _ ->
       list.flatten([
         list.reverse(body),
@@ -2976,7 +2976,9 @@ pub fn merge_all_with(
 ///
 /// Tables (`InlineTableValue` or `StandardTableValue`) merge recursively and
 /// keep the base table's kind. Dotted entry keys are normalized into nested
-/// tables. For any other pair of values the overlay wins.
+/// tables, with inline children inside inline tables so their entries remain
+/// writable with `set_inline_table`. For any other pair of values the overlay
+/// wins.
 pub fn merge_values(base: Value, over: Value) -> Value {
   // `OverlayWins` never reports a conflict, so the fallback is unreachable.
   merge_values_at(base, over, [], merge_options())
@@ -3000,18 +3002,19 @@ fn merge_values_at(
 ) -> Result(Value, MergeError) {
   case table_value_entries(base), table_value_entries(over) {
     Ok(base_entries), Ok(over_entries) -> {
+      let table = case base {
+        InlineTableValue(_) -> InlineTableValue
+        _ -> StandardTableValue
+      }
       use merged <- result.try(
         list.try_fold(
-          group_table_entries(over_entries),
-          group_table_entries(base_entries),
+          group_table_entries(over_entries, table),
+          group_table_entries(base_entries, table),
           fn(acc, entry) { merge_value_entry(acc, entry, key, options) },
         ),
       )
       let entries = list.map(merged, fn(entry) { #([entry.0], entry.1) })
-      case base {
-        InlineTableValue(_) -> Ok(InlineTableValue(entries))
-        _ -> Ok(StandardTableValue(entries))
-      }
+      Ok(table(entries))
     }
     Ok(_), Error(Nil) | Error(Nil), Ok(_) ->
       case options.conflicts {
@@ -3062,6 +3065,7 @@ fn table_value_entries(
 // Group dotted entries by their first key segment, preserving first-seen order.
 fn group_table_entries(
   entries: List(#(List(String), Value)),
+  table: fn(List(#(List(String), Value))) -> Value,
 ) -> List(#(String, Value)) {
   entries
   |> list.filter_map(fn(entry) { list.first(entry.0) })
@@ -3076,7 +3080,12 @@ fn group_table_entries(
       })
     case matching {
       [#([], value)] -> #(name, value)
-      _ -> #(name, StandardTableValue(matching))
+      _ -> {
+        let children =
+          group_table_entries(matching, table)
+          |> list.map(fn(entry) { #([entry.0], entry.1) })
+        #(name, table(children))
+      }
     }
   })
 }
@@ -3088,7 +3097,7 @@ type MergeState {
     active: List(String),
     // Comment lines directly above the next overlay entry, newest first.
     comments: List(String),
-    // Arrays of tables already replaced by this overlay.
+    // Array-of-tables runs already merged from this overlay.
     replaced: List(List(String)),
   )
 }
@@ -3141,8 +3150,30 @@ fn merge_entries(
     [ast.TableHeader(header), ..rest] -> {
       let path = header_key(header)
       let comments = list.reverse(state.comments)
-      case header_is_standard_table(header) {
-        True -> {
+      let in_overlay_array =
+        list.any(state.replaced, fn(array_path) {
+          array_path != path && key_utils.starts_with(path, array_path)
+        })
+      case in_overlay_array, header_is_standard_table(header) {
+        True, _ -> {
+          // A descendant can resume the last overlay record after other tables.
+          let #(segment, rest) = take_table_segment(rest, path, [])
+          let doc =
+            append_entries(
+              doc,
+              list.flatten([
+                list.map(comments, ast.Comment),
+                [ast.TableHeader(header)],
+                segment,
+              ]),
+            )
+          merge_entries(
+            doc,
+            rest,
+            MergeState(..state, active: path, comments: []),
+          )
+        }
+        False, True -> {
           use doc <- result.try(merge_table_header(
             doc,
             header,
@@ -3155,8 +3186,8 @@ fn merge_entries(
             MergeState(..state, active: path, comments: []),
           )
         }
-        False -> {
-          let #(segment, rest) = take_array_table_segment(rest, path, [])
+        False, False -> {
+          let #(segment, rest) = take_table_segment(rest, path, [])
           use doc <- result.try(merge_array_table(
             doc,
             path,
@@ -3181,10 +3212,9 @@ fn merge_entries(
   }
 }
 
-// Collect one `[[path]]` record run: everything up to the next header that is
-// not nested under `path`. Trailing comments and blank lines are left for the
-// next entry they precede.
-fn take_array_table_segment(
+// Collect a section and its descendants, leaving trailing comments and blank
+// lines with the next entry they precede.
+fn take_table_segment(
   entries: List(ast.Entry),
   path: List(String),
   collected: List(ast.Entry),
@@ -3192,16 +3222,15 @@ fn take_array_table_segment(
   case entries {
     [ast.TableHeader(header) as entry, ..rest] ->
       case key_utils.starts_with(header_key(header), path) {
-        True -> take_array_table_segment(rest, path, [entry, ..collected])
-        False -> finish_array_table_segment(collected, entries)
+        True -> take_table_segment(rest, path, [entry, ..collected])
+        False -> finish_table_segment(collected, entries)
       }
-    [entry, ..rest] ->
-      take_array_table_segment(rest, path, [entry, ..collected])
-    [] -> finish_array_table_segment(collected, [])
+    [entry, ..rest] -> take_table_segment(rest, path, [entry, ..collected])
+    [] -> finish_table_segment(collected, [])
   }
 }
 
-fn finish_array_table_segment(
+fn finish_table_segment(
   collected: List(ast.Entry),
   rest: List(ast.Entry),
 ) -> #(List(ast.Entry), List(ast.Entry)) {
@@ -3464,44 +3493,138 @@ fn append_entries(doc: Document, new_entries: List(ast.Entry)) -> Document {
 // Remove every header section and key/value pair at or below `path`.
 fn remove_subtree(doc: Document, path: List(String)) -> Document {
   let ast.Table(entries: entries, header: header) = doc.root
-  with_root(
-    doc,
-    ast.Table(remove_subtree_entries(entries, [], path, False), header),
-  )
+  with_root(doc, ast.Table(remove_subtree_entries(entries, [], path), header))
 }
 
 fn remove_subtree_entries(
   entries: List(ast.Entry),
   active_table: List(String),
   target: List(String),
-  skipping: Bool,
 ) -> List(ast.Entry) {
   case entries {
     [] -> []
     [ast.TableHeader(header) as entry, ..rest] -> {
       let table_key = header_key(header)
       case key_utils.starts_with(table_key, target) {
-        True -> remove_subtree_entries(rest, table_key, target, True)
-        False -> [
-          entry,
-          ..remove_subtree_entries(rest, table_key, target, False)
-        ]
+        True -> {
+          let #(_, rest) = take_table_segment(rest, target, [])
+          remove_subtree_entries(rest, table_key, target)
+        }
+        False -> [entry, ..remove_subtree_entries(rest, table_key, target)]
       }
     }
-    [_, ..rest] if skipping ->
-      remove_subtree_entries(rest, active_table, target, True)
-    [ast.KeyValue(key: key, ..) as entry, ..rest] -> {
+    [ast.KeyValue(key: key, value: value, ..) as entry, ..rest] -> {
       let full_key = list.append(active_table, key_to_strings(key))
-      let rest = remove_subtree_entries(rest, active_table, target, False)
+      let rest = remove_subtree_entries(rest, active_table, target)
       case key_utils.starts_with(full_key, target) {
         True -> rest
-        False -> [entry, ..rest]
+        False -> [
+          ast.KeyValue(
+            ..entry,
+            value: prune_inline_value(value, full_key, target),
+          ),
+          ..rest
+        ]
       }
     }
     [entry, ..rest] -> [
       entry,
-      ..remove_subtree_entries(rest, active_table, target, False)
+      ..remove_subtree_entries(rest, active_table, target)
     ]
+  }
+}
+
+fn prune_inline_value(
+  value: ast.Value,
+  active: List(String),
+  target: List(String),
+) -> ast.Value {
+  use <- bool.guard(when: !key_utils.starts_with(target, active), return: value)
+  case value {
+    ast.InlineTable(entries, source) -> {
+      let updated =
+        list.filter_map(entries, fn(entry) {
+          let full_key = list.append(active, key_to_strings(entry.key))
+          use <- bool.guard(
+            when: key_utils.starts_with(full_key, target),
+            return: Error(Nil),
+          )
+          Ok(
+            ast.InlineTableEntry(
+              ..entry,
+              value: prune_inline_value(entry.value, full_key, target),
+            ),
+          )
+        })
+      use <- bool.guard(when: updated == entries, return: value)
+      let tokens = william.tokenise(william.new(), source) |> list.drop(1)
+      ast.InlineTable(
+        updated,
+        rewrite_pruned_inline_table(tokens, entries, updated, [], ""),
+      )
+    }
+    _ -> value
+  }
+}
+
+// Keep trivia even when its entry is removed; a same-line comment after a
+// comma can belong to the preceding surviving entry.
+fn rewrite_pruned_inline_table(
+  tokens: List(william.Token),
+  original: List(ast.InlineTableEntry),
+  updated: List(ast.InlineTableEntry),
+  fragments: List(String),
+  pending_trivia: String,
+) -> String {
+  case original {
+    [] ->
+      "{"
+      <> string.join(list.reverse(fragments), ",")
+      <> pending_trivia
+      <> william.to_source(tokens)
+    [before, ..original] -> {
+      let #(key_tokens, rest) =
+        list.split_while(tokens, fn(token) { token != william.Equal })
+      let #(value_trivia, rest) =
+        list.split_while(list.drop(rest, 1), inline_token_is_trivia)
+      let #(_, rest) = take_inline_value_tokens(rest, 0, [])
+      let #(trailing, rest) = list.split_while(rest, inline_token_is_trivia)
+      let #(trailing, rest) = case rest {
+        [william.Comma, ..rest] -> #(trailing, rest)
+        _ -> #([], list.append(trailing, rest))
+      }
+      case list.find(updated, fn(entry) { entry.key == before.key }) {
+        Ok(after) -> {
+          let text =
+            pending_trivia
+            <> william.to_source(key_tokens)
+            <> "="
+            <> william.to_source(value_trivia)
+            <> emit_value(after.value)
+            <> william.to_source(trailing)
+          rewrite_pruned_inline_table(
+            rest,
+            original,
+            updated,
+            [text, ..fragments],
+            "",
+          )
+        }
+        Error(Nil) -> {
+          let #(leading, _) =
+            list.split_while(key_tokens, inline_token_is_trivia)
+          rewrite_pruned_inline_table(
+            rest,
+            original,
+            updated,
+            fragments,
+            pending_trivia
+              <> william.to_source(leading)
+              <> william.to_source(trailing),
+          )
+        }
+      }
+    }
   }
 }
 

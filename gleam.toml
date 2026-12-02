@@ -20,6 +20,8 @@ william = ">= 1.0.0 and < 2.0.0"
 [dev_dependencies]
 gleeunit = ">= 1.0.0 and < 2.0.0"
 glinter = ">= 2.19.0 and < 3.0.0"
+qcheck = ">= 1.0.5 and < 2.0.0"
+tom = ">= 2.1.0 and < 3.0.0"
 
 [tools.licence_audit]
 allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC"]

@@ -1,5 +1,7 @@
 import gleam/list
+import gleam/string
 import gleeunit
+import tom
 import tomlet
 
 pub fn main() -> Nil {
@@ -533,4 +535,219 @@ pub fn merge_array_of_tables_into_inline_table_fails_test() -> Nil {
   let assert Error(tomlet.MergeEditFailed(["a", "s"], tomlet.KeyConflict(_))) =
     tomlet.merge(parse("a = { s = [1] }\n"), parse("[[a.s]]\nn = 1\n"))
   Nil
+}
+
+pub fn merge_array_table_child_after_unrelated_section_test() -> Nil {
+  let over =
+    "[[servers]]\nname = \"one\"\n[logging]\nlevel = \"info\"\n# TLS settings\n[servers.tls]\nenabled = true\n"
+  list.each([tomlet.merge_options(), rejecting(), appending()], fn(options) {
+    let assert Ok(out) = merged_with("", over, options)
+    let doc = parse(out)
+    let assert Ok(tomlet.ArrayOfTablesValue([record])) =
+      tomlet.get(doc, ["servers"])
+    assert record == [#(["name"], tomlet.StringValue("one"))]
+    let assert Ok("info") = tomlet.get_string(doc, ["logging", "level"])
+    let assert Ok(True) = tomlet.get_bool(doc, ["servers", "tls", "enabled"])
+    assert out
+      == "[[servers]]\nname = \"one\"\n\n[logging]\nlevel = \"info\"\n\n# TLS settings\n[servers.tls]\nenabled = true\n"
+  })
+}
+
+pub fn merge_nested_array_after_unrelated_section_test() -> Nil {
+  let over =
+    "[[servers]]\nname = \"one\"\n[logging]\nlevel = \"info\"\n[[servers.routes]]\npath = \"/\"\n[metrics]\nenabled = true\n[[servers.routes]]\npath = \"/health\"\n"
+  let assert Ok(out) =
+    merged_with("[[servers]]\nname = \"base\"\n", over, appending())
+  let doc = parse(out)
+  let assert Ok(tomlet.ArrayOfTablesValue([base, added])) =
+    tomlet.get(doc, ["servers"])
+  assert base == [#(["name"], tomlet.StringValue("base"))]
+  assert added == [#(["name"], tomlet.StringValue("one"))]
+  let assert Ok(tomlet.ArrayOfTablesValue([first, second])) =
+    tomlet.get(doc, ["servers", "routes"])
+  assert first == [#(["path"], tomlet.StringValue("/"))]
+  assert second == [#(["path"], tomlet.StringValue("/health"))]
+  Nil
+}
+
+pub fn merge_replaces_dotted_subtree_inside_inline_table_test() -> Nil {
+  let out = merged("a = { b.c = 1, keep = 9 }\n", "a = { b = 2 }\n")
+  let doc = parse(out)
+  let assert Ok(2) = tomlet.get_int(doc, ["a", "b"])
+  let assert Ok(9) = tomlet.get_int(doc, ["a", "keep"])
+  let assert Error(tomlet.KeyNotFound(_)) = tomlet.get(doc, ["a", "b", "c"])
+  Nil
+}
+
+pub fn merge_replaces_deep_dotted_subtree_inside_inline_table_test() -> Nil {
+  let out =
+    merged(
+      "a = { nested = { b.c.d = 1, b.keep = 9 }, other = 10 }\n",
+      "[a.nested.b]\nc = 2\n",
+    )
+  let doc = parse(out)
+  let assert Ok(2) = tomlet.get_int(doc, ["a", "nested", "b", "c"])
+  let assert Ok(9) = tomlet.get_int(doc, ["a", "nested", "b", "keep"])
+  let assert Ok(10) = tomlet.get_int(doc, ["a", "other"])
+  Nil
+}
+
+pub fn merge_replaces_dotted_subtree_keeps_inline_comments_test() -> Nil {
+  let out =
+    merged(
+      "a = {\n  b.c = 1,\n  keep = 9, # keep this\n  b.d = 2,\n  # closing\n}\n",
+      "a = { b = 3 }\n",
+    )
+  let doc = parse(out)
+  let assert Ok(3) = tomlet.get_int(doc, ["a", "b"])
+  let assert Ok(9) = tomlet.get_int(doc, ["a", "keep"])
+  assert string.contains(out, "# keep this")
+  assert string.contains(out, "# closing")
+  Nil
+}
+
+pub fn merge_values_dotted_inline_tables_remain_writable_test() -> Nil {
+  let assert Ok(base) = tomlet.parse_value("{a.b = 1, a.deep.x = 3}")
+  let assert Ok(over) = tomlet.parse_value("{a.c = 2, fresh.deep.child = 4}")
+  let assert tomlet.InlineTableValue(entries) = tomlet.merge_values(base, over)
+  let assert Ok(doc) = tomlet.set_inline_table(tomlet.new(), ["value"], entries)
+  let doc = parse(tomlet.to_string(doc))
+  let assert Ok(1) = tomlet.get_int(doc, ["value", "a", "b"])
+  let assert Ok(2) = tomlet.get_int(doc, ["value", "a", "c"])
+  let assert Ok(3) = tomlet.get_int(doc, ["value", "a", "deep", "x"])
+  let assert Ok(4) = tomlet.get_int(doc, ["value", "fresh", "deep", "child"])
+  Nil
+}
+
+pub fn merge_replacement_keeps_next_header_comments_test() -> Nil {
+  list.each(["[[a]]\nx = 1\n", "[a]\nx = 1\n"], fn(section) {
+    let out =
+      merged(section <> "\n# about b\n# more about b\n[b]\ny = 2\n", "a = 3\n")
+    assert out == "a = 3\n\n# about b\n# more about b\n[b]\ny = 2\n"
+    assert_valid(out)
+  })
+}
+
+pub fn merge_keeps_children_with_each_array_record_test() -> Nil {
+  let base =
+    "[[servers]]\nid = 0\n[servers.meta]\nrank = 0\n[[servers.routes]]\npath = '/base'\n"
+  let over =
+    "[[servers]]\nid = 1\n[logging]\nenabled = true\n[servers.meta]\nrank = 10\n[[servers.routes]]\npath = '/one'\n[[servers]]\nid = 2\n[metrics]\nenabled = true\n[servers.meta]\nrank = 20\n[[servers.routes]]\npath = '/two'\n"
+  list.each([tomlet.ReplaceArrays, tomlet.AppendArrays], fn(arrays) {
+    list.each([tomlet.OverlayWins, tomlet.RejectConflict], fn(conflicts) {
+      let options =
+        tomlet.merge_options()
+        |> tomlet.merge_arrays(arrays)
+        |> tomlet.merge_type_conflicts(conflicts)
+      let assert Ok(out) = merged_with(base, over, options)
+      assert_valid(out)
+      let assert Ok(doc) = tom.parse(out)
+      let assert Ok(tom.ArrayOfTables(records)) = tom.get(doc, ["servers"])
+      let actual =
+        list.map(records, fn(record) {
+          let assert Ok(id) = tom.get_int(record, ["id"])
+          let assert Ok(rank) = tom.get_int(record, ["meta", "rank"])
+          let assert Ok(tom.ArrayOfTables([route])) =
+            tom.get(record, ["routes"])
+          let assert Ok(path) = tom.get_string(route, ["path"])
+          #(id, rank, path)
+        })
+      let expected = case arrays {
+        tomlet.ReplaceArrays -> [#(1, 10, "/one"), #(2, 20, "/two")]
+        tomlet.AppendArrays -> [
+          #(0, 0, "/base"),
+          #(1, 10, "/one"),
+          #(2, 20, "/two"),
+        ]
+      }
+      assert actual == expected
+    })
+  })
+}
+
+pub fn merge_prunes_dotted_entries_at_each_inline_position_test() -> Nil {
+  list.each(
+    [
+      "b.first = [1, { z = \"# = , }\" }], keep = 9",
+      "keep = 9, b.first = 'literal#{}', after = 10",
+      "keep = 9, b.first = true",
+      "b.first = 1, keep = 9, b.second = 2",
+      "b.first = 1, b.second = 2",
+      "\"b.c\" = 8, b.first = 1, keep = 9",
+    ],
+    fn(body) {
+      let source = "a = { " <> body <> " }\r\n"
+      let before = parse(source)
+      let out = merged(source, "a = { b = 3 }\n")
+      let doc = parse(out)
+      let assert Ok(3) = tomlet.get_int(doc, ["a", "b"])
+      list.each(["keep", "after", "b.c"], fn(key) {
+        assert tomlet.get(doc, ["a", key]) == tomlet.get(before, ["a", key])
+      })
+      assert !string.contains(string.replace(out, "\r\n", ""), "\n")
+    },
+  )
+}
+
+pub fn merge_pruning_keeps_escaped_keys_comments_and_crlf_test() -> Nil {
+  let out =
+    merged(
+      "a = {\r\n  b.first = [1, { z = '# = , }' }],\r\n  \"quote\\\"\\\\\" = '# keep {}', # sibling\r\n  b.second = 2,\r\n  # closing\r\n}\r\n",
+      "a = { b = 3 }\n",
+    )
+  let doc = parse(out)
+  let assert Ok(3) = tomlet.get_int(doc, ["a", "b"])
+  let assert Ok("# keep {}") = tomlet.get_string(doc, ["a", "quote\"\\"])
+  assert string.contains(out, "'# keep {}'")
+  assert string.contains(out, "# sibling")
+  assert string.contains(out, "# closing")
+  assert !string.contains(string.replace(out, "\r\n", ""), "\n")
+  Nil
+}
+
+pub fn merge_all_pruned_inline_path_remains_editable_test() -> Nil {
+  let assert Ok(doc) =
+    tomlet.merge_all([
+      parse("a = { b.c = 1, keep = 9 } # base\r\n"),
+      parse("a = { b = 2 }\n"),
+      parse("[a.b]\nd = 3\n"),
+    ])
+  let assert Ok(doc) = tomlet.set_int(doc, ["a", "b", "later"], 4)
+  let out = tomlet.to_string(doc)
+  let doc = parse(out)
+  let assert Ok(9) = tomlet.get_int(doc, ["a", "keep"])
+  let assert Ok(3) = tomlet.get_int(doc, ["a", "b", "d"])
+  let assert Ok(4) = tomlet.get_int(doc, ["a", "b", "later"])
+  let assert Error(tomlet.KeyNotFound(_)) = tomlet.get(doc, ["a", "b", "c"])
+  assert string.contains(out, "# base\r\n")
+  assert !string.contains(string.replace(out, "\r\n", ""), "\n")
+  Nil
+}
+
+pub fn merge_mixed_array_styles_replace_with_all_options_test() -> Nil {
+  list.each([tomlet.ReplaceArrays, tomlet.AppendArrays], fn(arrays) {
+    list.each([tomlet.OverlayWins, tomlet.RejectConflict], fn(conflicts) {
+      let options =
+        tomlet.merge_options()
+        |> tomlet.merge_arrays(arrays)
+        |> tomlet.merge_type_conflicts(conflicts)
+      let assert Ok(out) =
+        merged_with(
+          "servers = [{ id = 0 }]\n",
+          "[[servers]]\nid = 1\n",
+          options,
+        )
+      let assert Ok(tomlet.ArrayOfTablesValue([[#(["id"], tomlet.IntValue(1))]])) =
+        tomlet.get(parse(out), ["servers"])
+      let assert Ok(out) =
+        merged_with(
+          "[[servers]]\nid = 0\n",
+          "servers = [{ id = 1 }]\n",
+          options,
+        )
+      let assert Ok(tomlet.ArrayValue([
+        tomlet.InlineTableValue([#(["id"], tomlet.IntValue(1))]),
+      ])) = tomlet.get(parse(out), ["servers"])
+    })
+  })
 }
