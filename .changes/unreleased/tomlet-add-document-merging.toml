@@ -1,3 +1,12 @@
 package = "tomlet"
 kind = "Added"
-body = "Add merge, merge_with, merge_all, merge_all_with, merge_values, and merge_values_with for layered configuration. Overlay values win and tables merge recursively while keeping the base document's formatting. MergeOptions select whether arrays are replaced or appended and whether table/non-table conflicts are rejected."
+body = """
+Add document and value merging for layered configuration.
+
+  Use `merge` or `merge_all` to combine configuration documents, or `merge_values` \
+to combine plain values. Overlay values win and tables merge recursively. \
+Document merges keep the base document's formatting.
+
+  Use `merge_with`, `merge_all_with`, or `merge_values_with` with `MergeOptions` \
+to append arrays instead of replacing them, or reject table/non-table conflicts.
+"""

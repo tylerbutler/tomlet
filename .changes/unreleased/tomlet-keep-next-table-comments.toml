@@ -1,3 +1,8 @@
 package = "tomlet"
 kind = "Fixed"
-body = "Keys inserted into a table by the set_* helpers now go after the table's last key, so blank lines and comments above the next table header stay attached to that header."
+body = """
+Keep comments above the next table attached to its header.
+
+  The `set_*` helpers insert new keys after the table's last key, before the \
+blank lines and comments that precede the next table header.
+"""
