@@ -192,6 +192,38 @@ rejected explicitly. For example, passing `StandardTableValue` or
 `append_array_of_tables` returns `Error(InvalidValue)` instead of silently
 flattening the table shape.
 
+## Layered configuration
+
+`merge` overlays one document onto another, so configuration can be split
+across files where later files only list the keys they change. Values in the
+overlay win and tables merge recursively. `merge_all` folds a list of documents
+in order.
+
+```gleam
+let assert Ok(base) =
+  tomlet.parse("[sun]\ntemp = \"hot\"\nradius = \"really big\"\n")
+let assert Ok(over) = tomlet.parse("[sun]\ntemp = \"cool\"\n")
+let assert Ok(doc) = tomlet.merge_all([base, over])
+tomlet.to_string(doc)
+// -> "[sun]\ntemp = \"cool\"\nradius = \"really big\"\n"
+```
+
+The result keeps the base document's formatting. Overridden values are replaced
+in place using the overlay's lexical form. Keys and tables that exist only in
+the overlay are added with the comments written directly above them. An overlay
+`[table]` merges into a base inline table, and the reverse.
+
+Use `merge_with` and `merge_all_with` with `merge_options()` to change two
+behaviors:
+
+- `merge_arrays(AppendArrays)` appends overlay array items instead of
+  replacing the array. It applies to inline arrays and arrays of tables.
+- `merge_type_conflicts(RejectConflict)` returns `MergeTypeConflict` when a
+  table and a non-table value meet at the same key, instead of letting the
+  overlay win.
+
+`merge_values` and `merge_values_with` apply the same rules to plain `Value`s.
+
 ## Examples
 
 Read typed values:
