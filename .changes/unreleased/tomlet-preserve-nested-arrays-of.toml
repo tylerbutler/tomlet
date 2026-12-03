@@ -1,3 +1,0 @@
-package = "tomlet"
-kind = "Fixed"
-body = "Preserve nested arrays of tables and empty child tables when reading their parent with `get`. Indexed reads now include the subtables that belong to each record."
