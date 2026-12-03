@@ -1,0 +1,9 @@
+package = "tomlet"
+kind = "Fixed"
+body = """
+Keep comments above the next table attached to its header.
+
+  The `set_*` helpers insert new keys after the table's last key, before the \
+blank lines and comments that precede the next table header. Edits also keep \
+same-line comments on surviving table and array-of-tables headers.
+"""

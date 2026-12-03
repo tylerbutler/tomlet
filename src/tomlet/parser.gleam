@@ -384,8 +384,11 @@ fn parse_header_tokens(
   }
   case closer {
     Ok(after_close) -> {
-      use rest <- result.try(scan_header_trailing(after_close, open_offset))
-      let header = ast.Header(ast.Key(segments), kind, ast.Trivia(""))
+      use #(trailing, rest) <- result.try(
+        scan_trailing(after_close, "")
+        |> result.replace_error(Unexpected("", ExpectedTableHeader, open_offset)),
+      )
+      let header = ast.Header(ast.Key(segments), kind, ast.Trivia(trailing))
       let entry = ast.TableHeader(header)
       use next_state <- result.try(apply_header_state(
         state,
@@ -413,22 +416,6 @@ fn after_key_is_close_array_table(
   case spans {
     [lexer.Spanned(william.CloseArrayTable, _), ..rest] -> Ok(rest)
     _ -> Error(Nil)
-  }
-}
-
-fn scan_header_trailing(
-  spans: List(lexer.Spanned),
-  open_offset: Int,
-) -> Result(List(lexer.Spanned), ParseError) {
-  case spans {
-    [] -> Ok([])
-    [lexer.Spanned(william.Whitespace(_), _), ..rest] ->
-      scan_header_trailing(rest, open_offset)
-    [lexer.Spanned(william.Comment(_), _), ..rest] ->
-      scan_header_trailing(rest, open_offset)
-    [lexer.Spanned(william.EndOfLine(_), _), ..rest] -> Ok(rest)
-    [lexer.Spanned(_, _), ..] ->
-      Error(Unexpected("", ExpectedTableHeader, open_offset))
   }
 }
 

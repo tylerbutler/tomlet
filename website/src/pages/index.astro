@@ -7,6 +7,7 @@ import { Event } from "astro-tinylytics";
 const repo = "https://github.com/tylerbutler/tomlet";
 const docs = "https://hexdocs.pm/tomlet/";
 const decodeDocs = `${docs}tomlet.html#decode`;
+const mergeDocs = `${docs}tomlet.html#merge`;
 const hex = "https://hex.pm/packages/tomlet";
 
 const keep = (s: string, kind = "kept") => {
@@ -77,6 +78,17 @@ const decoderApi =
 }
 
 <span class="t-mod">tomlet</span>.<span class="t-fn">decode</span>(input, package_decoder)`;
+
+const mergeBase =
+`<span class="t-com"># the user's favorite snack</span>
+<span class="t-key">snack</span> <span class="t-eq">=</span> <span class="t-str">"tomato"</span>  <span class="t-com"># raw, with salt</span>`;
+
+const mergeOverlay =
+`<span class="t-key">snack</span> <span class="t-eq">=</span> <span class="t-str">"tomato sandwich"</span>`;
+
+const mergeResult =
+`${keep("# the user's favorite snack")}
+<span class="t-key">snack</span> <span class="t-eq">=</span> <span class="t-str">"tomato sandwich"</span>  ${keep("# raw, with salt")}`;
 ---
 
 <Layout>
@@ -319,6 +331,39 @@ const decoderApi =
       </div>
     </section>
 
+    <section class="section merge" id="merge" aria-labelledby="merge-title">
+      <div class="wrap taste__inner">
+        <div class="taste__copy flow">
+          <h2 id="merge-title">Layer your config.<br />Keep your comments.</h2>
+          <p class="measure">
+            Split defaults and overrides across files. Later values win and
+            tables merge recursively. The result keeps the base key order,
+            line endings, and comments on surviving entries.
+          </p>
+          <p class="measure">
+            Parse each file, then pass the documents to <code>merge_all</code>
+            in order. The snack changes; both comments stay.
+            Use <code>merge_all_with</code> and <code>MergeOptions</code>
+            to append arrays or reject table/non-table conflicts.
+          </p>
+          <div class="taste__links">
+            <Event name="docs.merge" as="a" class="btn btn--primary" href={mergeDocs}>Read merge docs</Event>
+          </div>
+          <p class="merge__version">New in v1.6.0.</p>
+        </div>
+
+        <div class="merge__demo" aria-label="Base configuration and overlay merged with comments preserved">
+          <CodePanel label="base.toml" lang="toml" code={mergeBase} />
+          <CodePanel label="overlay.toml" lang="toml" code={mergeOverlay} />
+          <div class="demo__op">
+            <code class="demo__op-call"><span class="t-mod">tomlet</span>.<span class="t-fn">merge_all</span>([base, over])</code>
+            <span class="demo__op-arrow" aria-hidden="true">↓</span>
+          </div>
+          <CodePanel label="merged result" lang="toml" code={mergeResult} />
+        </div>
+      </div>
+    </section>
+
     <!-- ============ WHY ============ -->
     <section class="section why">
       <div class="wrap why__inner">
@@ -390,6 +435,7 @@ const decoderApi =
         <div class="foot__col">
           <h4>Learn</h4>
           <a href={docs}>API documentation</a>
+          <a href="#merge">Layered configuration</a>
           <a href="https://toml.io/en/v1.1.0">TOML 1.1 spec</a>
           <a href="https://toml.io/en/v1.0.0">TOML 1.0 spec</a>
         </div>
@@ -816,6 +862,10 @@ const decoderApi =
       justify-self: end;
     }
   }
+
+  .merge__demo { display: grid; gap: 0.9rem; min-width: 0; }
+  .merge__demo .demo__op { padding-block: 0.2rem; }
+  .taste__copy .merge__version { font-size: var(--step--1); }
 
   /* ---------- WHY ---------- */
   .why { background: var(--ink); color: var(--eggshell); }

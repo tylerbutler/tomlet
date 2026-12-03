@@ -132,3 +132,16 @@ pub fn edit_preserves_multiline_array_trailing_comment_test() {
   assert tomlet.get_int(reparsed, ["y"]) == Ok(100)
   assert string.contains(output, "# done")
 }
+
+pub fn inserted_key_keeps_next_table_comment_attached_test() {
+  let assert Ok(doc) = tomlet.parse("[a]\nx = 1\n\n# about b\n[b]\ny = 2\n")
+  let assert Ok(edited) = tomlet.set_int(doc, ["a", "z"], 3)
+  assert tomlet.to_string(edited)
+    == "[a]\nx = 1\nz = 3\n\n# about b\n[b]\ny = 2\n"
+}
+
+pub fn inserted_root_key_keeps_next_table_comment_attached_test() {
+  let assert Ok(doc) = tomlet.parse("x = 1\n\n# about b\n[b]\ny = 2\n")
+  let assert Ok(edited) = tomlet.set_int(doc, ["z"], 3)
+  assert tomlet.to_string(edited) == "x = 1\nz = 3\n\n# about b\n[b]\ny = 2\n"
+}

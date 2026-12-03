@@ -5,15 +5,26 @@
 
 import gleam/bool
 import gleam/list
-import gleam/option.{type Option, None, Some}
+import gleam/option.{None, Some}
 import tomlet/ast
 import tomlet/key as key_utils
 
 pub fn get(table: ast.Table, path: List(String)) -> Result(ast.Value, Nil) {
   let ast.Table(entries: entries, header: _) = table
-  case collect_array_tables(entries, path) {
-    [] -> scan_entries(entries, [], path)
-    tables -> Ok(ast.ArrayOfTables(tables))
+  case
+    list.drop_while(entries, fn(entry) {
+      case entry {
+        ast.TableHeader(ast.Header(key:, kind: ast.ArrayOfTablesHeader, ..)) ->
+          key_utils.to_strings(key) != path
+        _ -> True
+      }
+    })
+  {
+    [ast.TableHeader(header), ..rest] -> {
+      let #(tables, _) = take_array_tables(header, rest)
+      Ok(ast.ArrayOfTables(tables))
+    }
+    _ -> scan_entries(entries, [], path)
   }
 }
 
@@ -90,79 +101,110 @@ fn scan_inline_entry(
   }
 }
 
-fn collect_array_tables(
+// Keep descendant sections with the latest record, even when an unrelated
+// section intervenes. Return the other sections for the enclosing table.
+pub fn take_array_tables(
+  first: ast.Header,
   entries: List(ast.Entry),
-  target: List(String),
-) -> List(ast.Table) {
-  collect_array_tables_loop(entries, target, None, [], [])
+) -> #(List(ast.Table), List(ast.Entry)) {
+  collect_array_tables_loop(
+    entries,
+    key_utils.to_strings(first.key),
+    ast.Table([], Some(first)),
+    True,
+    [],
+    [],
+  )
 }
 
 fn collect_array_tables_loop(
   entries: List(ast.Entry),
   target: List(String),
-  current_header: Option(ast.Header),
-  current_entries: List(ast.Entry),
+  current: ast.Table,
+  active: Bool,
   tables: List(ast.Table),
-) -> List(ast.Table) {
+  other: List(ast.Entry),
+) -> #(List(ast.Table), List(ast.Entry)) {
   case entries {
-    [] ->
-      list.reverse(finish_array_table(current_header, current_entries, tables))
-    [entry, ..rest] ->
-      case entry {
-        ast.TableHeader(header) -> {
-          let next_tables =
-            finish_array_table(current_header, current_entries, tables)
-          collect_array_table_header(header, rest, target, next_tables)
+    [] -> #(
+      list.reverse(finish_array_table(current, tables)),
+      list.reverse(other),
+    )
+    [ast.TableHeader(header) as entry, ..rest] -> {
+      let key = key_utils.to_strings(header.key)
+      let next_record = key == target && header.kind == ast.ArrayOfTablesHeader
+      let child = key != target && key_utils.starts_with(key, target)
+      let ends_record =
+        key_utils.starts_with(target, key)
+        && { header.kind == ast.ArrayOfTablesHeader || key == target }
+      case next_record, child && current.header != None, ends_record {
+        True, _, _ ->
+          collect_array_tables_loop(
+            rest,
+            target,
+            ast.Table([], Some(header)),
+            True,
+            finish_array_table(current, tables),
+            other,
+          )
+        False, True, _ -> {
+          let relative =
+            ast.Key(list.drop(header.key.segments, list.length(target)))
+          let entry = ast.TableHeader(ast.Header(..header, key: relative))
+          collect_array_tables_loop(
+            rest,
+            target,
+            ast.Table(..current, entries: [entry, ..current.entries]),
+            True,
+            tables,
+            other,
+          )
         }
-        _ ->
-          case current_header {
-            Some(_) ->
-              collect_array_tables_loop(
-                rest,
-                target,
-                current_header,
-                [entry, ..current_entries],
-                tables,
-              )
-            None ->
-              collect_array_tables_loop(
-                rest,
-                target,
-                current_header,
-                current_entries,
-                tables,
-              )
-          }
+        False, False, True -> {
+          // A new enclosing array record cannot resume this child record.
+          collect_array_tables_loop(
+            rest,
+            target,
+            ast.Table([], None),
+            False,
+            finish_array_table(current, tables),
+            [entry, ..other],
+          )
+        }
+        False, False, False ->
+          collect_array_tables_loop(rest, target, current, False, tables, [
+            entry,
+            ..other
+          ])
       }
-  }
-}
-
-fn collect_array_table_header(
-  header: ast.Header,
-  rest: List(ast.Entry),
-  target: List(String),
-  next_tables: List(ast.Table),
-) -> List(ast.Table) {
-  case header {
-    ast.Header(key: key, kind: ast.ArrayOfTablesHeader, trivia: _) -> {
-      let next_header = case key_utils.to_strings(key) == target {
-        True -> Some(header)
-        False -> None
-      }
-      collect_array_tables_loop(rest, target, next_header, [], next_tables)
     }
-    _ -> collect_array_tables_loop(rest, target, None, [], next_tables)
+    [entry, ..rest] ->
+      case active {
+        True ->
+          collect_array_tables_loop(
+            rest,
+            target,
+            ast.Table(..current, entries: [entry, ..current.entries]),
+            True,
+            tables,
+            other,
+          )
+        False ->
+          collect_array_tables_loop(rest, target, current, False, tables, [
+            entry,
+            ..other
+          ])
+      }
   }
 }
 
 fn finish_array_table(
-  current_header: Option(ast.Header),
-  current_entries: List(ast.Entry),
+  current: ast.Table,
   tables: List(ast.Table),
 ) -> List(ast.Table) {
-  case current_header {
-    Some(header) -> [
-      ast.Table(entries: list.reverse(current_entries), header: Some(header)),
+  case current.header {
+    Some(_) -> [
+      ast.Table(..current, entries: list.reverse(current.entries)),
       ..tables
     ]
     None -> tables

@@ -192,6 +192,61 @@ rejected explicitly. For example, passing `StandardTableValue` or
 `append_array_of_tables` returns `Error(InvalidValue)` instead of silently
 flattening the table shape.
 
+## Layered configuration
+
+`merge` overlays one document onto another, so configuration can be split
+across files where later files only list the keys they change. Values in the
+overlay win and tables merge recursively. `merge_all` folds a list of documents
+in order.
+
+```gleam
+let base_source =
+  "
+# the user's favorite snack
+snack = \"tomato\"  # raw, with salt
+"
+let over_source = "snack = \"tomato sandwich\"\n"
+
+case tomlet.parse(base_source) {
+  Ok(base) ->
+    case tomlet.parse(over_source) {
+      Ok(over) ->
+        case tomlet.merge_all([base, over]) {
+          Ok(doc) -> tomlet.to_string(doc)
+          // -> "
+          // # the user's favorite snack
+          // snack = \"tomato sandwich\"  # raw, with salt
+          // "
+          Error(error) -> handle_merge_error(error)
+        }
+      Error(error) -> handle_parse_error(error)
+    }
+  Error(error) -> handle_parse_error(error)
+}
+```
+
+The result keeps the base key order, line endings, and comments on surviving
+entries and table headers. When a value replaces another at the same key, it
+uses the overlay's spelling. Edited documents can use default spacing around
+`=`. New key/value assignments keep the comments directly above them and on
+the same line. When an overlay `[table]` adds a key to a base inline table,
+those comments go above the enclosing assignment so the result remains valid
+TOML 1.0. When a merge copies individual fields out of an overlay inline
+table, it does not copy comments between those fields.
+
+Use `merge_with` and `merge_all_with` with `merge_options()` to change two
+behaviors:
+
+- `merge_arrays(AppendArrays)` appends overlay array items instead of
+  replacing the array when both layers use the same array form. If one uses
+  `servers = [{ id = 1 }]` and the other uses `[[servers]]`, the overlay replaces
+  the base array, even with `RejectConflict`.
+- `merge_type_conflicts(RejectConflict)` returns `MergeTypeConflict` when a
+  table and a non-table value meet at the same key, instead of letting the
+  overlay win.
+
+`merge_values` and `merge_values_with` apply the same rules to plain `Value`s.
+
 ## Examples
 
 Read typed values:
