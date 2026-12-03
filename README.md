@@ -225,16 +225,22 @@ case tomlet.parse(base_source) {
 }
 ```
 
-The result keeps the base document's formatting. Overridden values are replaced
-in place using the overlay's lexical form. Keys and tables that exist only in
-the overlay are added with the comments written directly above them. An overlay
-`[table]` merges into a base inline table, and the reverse.
+The result keeps the base key order, line endings, and comments on surviving
+entries and table headers. When a value replaces another at the same key, it
+uses the overlay's spelling. Edited documents can use default spacing around
+`=`. New key/value assignments keep the comments directly above them and on
+the same line. When an overlay `[table]` adds a key to a base inline table,
+those comments go above the enclosing assignment so the result remains valid
+TOML 1.0. When a merge copies individual fields out of an overlay inline
+table, it does not copy comments between those fields.
 
 Use `merge_with` and `merge_all_with` with `merge_options()` to change two
 behaviors:
 
 - `merge_arrays(AppendArrays)` appends overlay array items instead of
-  replacing the array. It applies to inline arrays and arrays of tables.
+  replacing the array when both layers use the same array form. If one uses
+  `servers = [{ id = 1 }]` and the other uses `[[servers]]`, the overlay replaces
+  the base array, even with `RejectConflict`.
 - `merge_type_conflicts(RejectConflict)` returns `MergeTypeConflict` when a
   table and a non-table value meet at the same key, instead of letting the
   overlay win.

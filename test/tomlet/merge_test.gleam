@@ -591,7 +591,11 @@ pub fn merge_array_table_child_after_unrelated_section_test() -> Nil {
     let doc = parse(out)
     let assert Ok(tomlet.ArrayOfTablesValue([record])) =
       tomlet.get(doc, ["servers"])
-    assert record == [#(["name"], tomlet.StringValue("one"))]
+    assert record
+      == [
+        #(["name"], tomlet.StringValue("one")),
+        #(["tls", "enabled"], tomlet.BoolValue(True)),
+      ]
     let assert Ok("info") = tomlet.get_string(doc, ["logging", "level"])
     let assert Ok(True) = tomlet.get_bool(doc, ["servers", "tls", "enabled"])
     assert out
@@ -608,9 +612,13 @@ pub fn merge_nested_array_after_unrelated_section_test() -> Nil {
   let assert Ok(tomlet.ArrayOfTablesValue([base, added])) =
     tomlet.get(doc, ["servers"])
   assert base == [#(["name"], tomlet.StringValue("base"))]
-  assert added == [#(["name"], tomlet.StringValue("one"))]
   let assert Ok(tomlet.ArrayOfTablesValue([first, second])) =
     tomlet.get(doc, ["servers", "routes"])
+  assert added
+    == [
+      #(["name"], tomlet.StringValue("one")),
+      #(["routes"], tomlet.ArrayOfTablesValue([first, second])),
+    ]
   assert first == [#(["path"], tomlet.StringValue("/"))]
   assert second == [#(["path"], tomlet.StringValue("/health"))]
   Nil
@@ -796,4 +804,79 @@ pub fn merge_mixed_array_styles_replace_with_all_options_test() -> Nil {
       ])) = tomlet.get(parse(out), ["servers"])
     })
   })
+}
+
+pub fn merge_values_from_get_keeps_nested_array_records_test() -> Nil {
+  let doc =
+    parse(
+      "[[outer.workers]]\nid = 1\n[other]\nx = 0\n[outer.workers.meta]\nrank = 4\n[[outer.workers.jobs]]\nid = 9\n[[outer.workers]]\nid = 2\n[outer.workers.empty]\n[[outer.workers]]\n",
+    )
+  let assert Ok(outer) = tomlet.get(doc, ["outer"])
+  let merged =
+    tomlet.merge_values(outer, table([#("enabled", tomlet.BoolValue(True))]))
+  let assert Ok(tomlet.ArrayOfTablesValue([_, _, []])) =
+    tomlet.value_get(merged, ["workers"])
+  assert tomlet.value_get(merged, ["workers", "1", "empty"]) == Ok(table([]))
+  list.each(
+    [
+      #(["0", "id"], 1),
+      #(["0", "meta", "rank"], 4),
+      #(["0", "jobs", "0", "id"], 9),
+      #(["1", "id"], 2),
+    ],
+    fn(example) {
+      assert tomlet.value_get(merged, ["workers", ..example.0])
+        == Ok(tomlet.IntValue(example.1))
+    },
+  )
+}
+
+pub fn merge_values_standard_children_into_inline_are_writable_test() -> Nil {
+  let child = table([#("deep", table([#("id", tomlet.IntValue(7))]))])
+  let records =
+    tomlet.ArrayOfTablesValue([[#(["name"], tomlet.StringValue("one"))]])
+  let over =
+    table([#("child", child), #("extra", child), #("records", records)])
+  let assert Ok(base) = tomlet.parse_value("{ child = 0 }")
+  let assert tomlet.InlineTableValue(entries) = tomlet.merge_values(base, over)
+  let assert Ok(doc) =
+    tomlet.set_inline_table(tomlet.new(), ["result"], entries)
+  let reparsed = parse(tomlet.to_string(doc))
+  assert tomlet.get_int(reparsed, ["result", "child", "deep", "id"]) == Ok(7)
+  assert tomlet.get_int(reparsed, ["result", "extra", "deep", "id"]) == Ok(7)
+  assert tomlet.get(reparsed, ["result", "records", "0", "name"])
+    == Ok(tomlet.StringValue("one"))
+}
+
+pub fn merge_retains_header_and_inline_destination_comments_test() -> Nil {
+  let base = "server = {} # base\n[keep]  # production\n"
+  let over =
+    "[server]\n# milliseconds\ntimeout = 500 # override\n# extra\n[server.tls] # optional\n[new] # from overlay\n[[new.jobs]] # record\n"
+  let output = merged(base, over)
+  assert output
+    == "# milliseconds\n# override\n# extra\n# optional\nserver = { timeout = 500, tls = {} } # base\n[keep]  # production\n\n[new] # from overlay\n\n[[new.jobs]] # record\n"
+  let assert Ok(_) = tomlet.parse_with(output, tomlet.Toml10)
+  Nil
+}
+
+pub fn merge_accepts_escaped_line_breaks_in_parsed_keys_test() -> Nil {
+  let base = parse("\"old\\nkey\" = 1\ninline = {}\n")
+  let over =
+    parse(
+      "\"old\\u000Akey\" = 2\n\"new\\u000Dkey\".\"nested\\u000Akey\" = 3\n[inline]\n\"item\\u000Akey\" = 4\n",
+    )
+  let assert Ok(doc) = tomlet.merge(base, over)
+  let output = tomlet.to_string(doc)
+  assert string.contains(output, "\"old\\nkey\" = 2")
+  assert string.contains(
+    output,
+    "[\"new\\u000Dkey\"]\n\"nested\\u000Akey\" = 3",
+  )
+  assert string.contains(output, "\"item\\u000Akey\" = 4")
+  let reparsed = parse(output)
+  assert tomlet.get_int(reparsed, ["old\nkey"]) == Ok(2)
+  assert tomlet.get_int(reparsed, ["new\rkey", "nested\nkey"]) == Ok(3)
+  let assert Error(tomlet.InvalidKeySegment(_)) =
+    tomlet.set_int(base, ["old\nkey"], 4)
+  Nil
 }

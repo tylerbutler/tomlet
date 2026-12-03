@@ -434,6 +434,147 @@ pub fn merged_inline_values_remain_writable_test() -> Nil {
   })
 }
 
+pub fn merged_record_values_match_generated_records_test() -> Nil {
+  let children =
+    qcheck.generic_list(qcheck.bounded_int(-20, 20), qcheck.bounded_int(1, 3))
+  use records <- qcheck.run(
+    config(),
+    qcheck.generic_list(children, qcheck.bounded_int(1, 4)),
+  )
+  let source =
+    records
+    |> list.index_map(fn(ids, index) {
+      let id = int.to_string(index)
+      "[[parent.workers]]\nid = "
+      <> id
+      <> "\n[unrelated."
+      <> id
+      <> "]\n"
+      <> string.concat(
+        list.map(ids, fn(child) {
+          "[[parent.workers.children]]\nid = " <> int.to_string(child) <> "\n"
+        }),
+      )
+    })
+    |> string.concat
+  let assert Ok(doc) = tomlet.parse(source)
+  let assert Ok(parent) = tomlet.get(doc, ["parent"])
+  let merged = tomlet.merge_values(parent, tomlet.StandardTableValue([]))
+  let expected =
+    list.index_map(records, fn(ids, index) {
+      let children = list.map(ids, fn(id) { [#(["id"], tomlet.IntValue(id))] })
+      [
+        #(["id"], tomlet.IntValue(index)),
+        #(["children"], tomlet.ArrayOfTablesValue(children)),
+      ]
+    })
+  assert tomlet.value_get(merged, ["workers"])
+    == Ok(tomlet.ArrayOfTablesValue(expected))
+}
+
+pub fn merged_header_values_are_writable_inside_inline_tables_test() -> Nil {
+  use #(base, child, key) <- qcheck.run(
+    config(),
+    qcheck.tuple3(table_generator(1), table_generator(2), key_generator()),
+  )
+  let assert Ok(inline) = tomlet.parse_value(inline_value(base, False))
+  let assert tom.Table(fields) = child
+  let assert Ok(source) = tomlet.parse(render_section(fields, ["child"], False))
+  let assert Ok(standard) = tomlet.get(source, ["child"])
+  let overlay = tomlet.StandardTableValue([#([key], standard)])
+  let assert tomlet.InlineTableValue(entries) =
+    tomlet.merge_values(inline, overlay)
+  let assert Ok(doc) = tomlet.set_inline_table(tomlet.new(), ["value"], entries)
+  let assert tom.Table(written) = parsed_model(tomlet.to_string(doc))
+  let expected =
+    reference_merge(
+      base,
+      tom.Table(dict.from_list([#(key, child)])),
+      tomlet.ReplaceArrays,
+    )
+  assert dict.get(written, "value") == Ok(expected)
+}
+
+pub fn merged_comments_stay_with_their_entries_test() -> Nil {
+  use #(key, inline, array_header, crlf) <- qcheck.run(
+    config(),
+    qcheck.tuple4(key_generator(), qcheck.bool(), qcheck.bool(), qcheck.bool()),
+  )
+  let eol = case crlf {
+    True -> "\r\n"
+    False -> "\n"
+  }
+  let section = case inline {
+    True -> "destination = {}"
+    False -> "[destination]"
+  }
+  let header =
+    case array_header {
+      True -> "[[retained]]"
+      False -> "[retained]"
+    }
+    <> " # keep header"
+  let field = quote(key)
+  let leading = "# before " <> field
+  let trailing = "# on " <> field
+  let assert Ok(base) = tomlet.parse(section <> eol <> header <> eol)
+  let assert Ok(over) =
+    tomlet.parse(
+      "[destination]\n"
+      <> leading
+      <> "\n"
+      <> field
+      <> " = 7 "
+      <> trailing
+      <> "\n",
+    )
+  let assert Ok(doc) = tomlet.merge(base, over)
+  let output = tomlet.to_string(doc)
+  let assert Ok(reparsed) = tomlet.parse_with(output, tomlet.Toml10)
+  assert tomlet.get_int(reparsed, ["destination", key]) == Ok(7)
+  assert list.contains(string.split(output, eol), header)
+  let expected = case inline {
+    True -> leading <> eol <> trailing <> eol <> "destination ="
+    False -> leading <> eol <> field <> " = 7 " <> trailing <> eol
+  }
+  assert string.contains(output, expected)
+}
+
+pub fn merged_keys_keep_spelling_on_insert_and_overwrite_test() -> Nil {
+  let escapes =
+    qcheck.from_generators(qcheck.return(#("\n", "\\n", "\\u000A")), [
+      qcheck.return(#("\r", "\\r", "\\u000D")),
+      qcheck.return(#("\n", "\\n", "\\U0000000a")),
+      qcheck.return(#("\r", "\\r", "\\U0000000d")),
+    ])
+  use #(#(decoded, short, long), reverse, inline, scope) <- qcheck.run(
+    config(),
+    qcheck.tuple4(escapes, qcheck.bool(), qcheck.bool(), key_generator()),
+  )
+  let #(original, alternative) = case reverse {
+    True -> #(long, short)
+    False -> #(short, long)
+  }
+  let existing = "\"old" <> original <> "\""
+  let overwrite = "\"old" <> alternative <> "\""
+  let inserted = "\"new" <> alternative <> "\""
+  let header = "[" <> quote(scope) <> "]\n"
+  let base_source = case inline {
+    True -> quote(scope) <> " = { " <> existing <> " = 0 }\n"
+    False -> header <> existing <> " = 0\n"
+  }
+  let assert Ok(base) = tomlet.parse(base_source)
+  let assert Ok(over) =
+    tomlet.parse(header <> overwrite <> " = 1\n" <> inserted <> " = 2\n")
+  let assert Ok(doc) = tomlet.merge(base, over)
+  let output = tomlet.to_string(doc)
+  let assert Ok(reparsed) = tomlet.parse(output)
+  assert tomlet.get_int(reparsed, [scope, "old" <> decoded]) == Ok(1)
+  assert tomlet.get_int(reparsed, [scope, "new" <> decoded]) == Ok(2)
+  assert string.contains(output, existing)
+  assert string.contains(output, inserted)
+}
+
 pub fn layered_merges_remain_editable_test() -> Nil {
   let generator =
     qcheck.tuple5(

@@ -337,8 +337,8 @@ const mergeResult =
           <h2 id="merge-title">Layer your config.<br />Keep your comments.</h2>
           <p class="measure">
             Split defaults and overrides across files. Later values win and
-            tables merge recursively, while the result keeps the base
-            document's formatting.
+            tables merge recursively. The result keeps the base key order,
+            line endings, and comments on surviving entries.
           </p>
           <p class="measure">
             Parse each file, then pass the documents to <code>merge_all</code>

@@ -13,6 +13,7 @@ import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/set.{type Set}
 import gleam/string
 import tomlet/ast
 import tomlet/key as key_utils
@@ -743,6 +744,8 @@ fn with_root(doc: Document, root: ast.Table) -> Document {
 ///
 /// Use `get` instead of the typed `get_*` helpers when you need to inspect
 /// arrays, inline tables, standard tables, arrays of tables, or special floats.
+/// Reading a parent table keeps nested arrays of tables as `ArrayOfTablesValue`.
+/// Each record includes its own fields and subtables, including empty tables.
 ///
 /// Path segments that name an array or array of tables can be followed by a
 /// non-negative decimal index to descend into it, e.g.
@@ -1272,42 +1275,6 @@ fn prepend_unique(items: List(String), item: String) -> List(String) {
   [item, ..items]
 }
 
-fn entry_defines_target_table(entry: ast.Entry, target: List(String)) -> Bool {
-  case entry {
-    ast.TableHeader(header) ->
-      header_is_standard_table(header) && header_key(header) == target
-    _ -> False
-  }
-}
-
-fn collect_key_value_entry(
-  key: ast.Key,
-  value: ast.Value,
-  rest: List(ast.Entry),
-  active_table: List(String),
-  next_active_table: List(String),
-  target: List(String),
-  next_found: Bool,
-  collected: List(#(List(String), Value)),
-) -> #(List(#(List(String), Value)), Bool) {
-  let full_key = list.append(active_table, key_to_strings(key))
-  case key_utils.starts_with(full_key, target) && full_key != target {
-    True ->
-      collect_table_entries(rest, next_active_table, target, True, [
-        #(list.drop(full_key, list.length(target)), public_value(value)),
-        ..collected
-      ])
-    False ->
-      collect_table_entries(
-        rest,
-        next_active_table,
-        target,
-        next_found,
-        collected,
-      )
-  }
-}
-
 fn collect_table_entries(
   entries: List(ast.Entry),
   active_table: List(String),
@@ -1316,35 +1283,82 @@ fn collect_table_entries(
   collected: List(#(List(String), Value)),
 ) -> #(List(#(List(String), Value)), Bool) {
   case entries {
-    [] -> #(list.reverse(collected), found)
-    [entry, ..rest] -> {
-      let next_active_table = case entry {
-        ast.TableHeader(header) -> header_key(header)
-        _ -> active_table
-      }
-      let next_found = found || entry_defines_target_table(entry, target)
-      case entry {
-        ast.KeyValue(key: key, value: value, ..) ->
-          collect_key_value_entry(
-            key,
-            value,
-            rest,
-            active_table,
-            next_active_table,
-            target,
-            next_found,
-            collected,
-          )
-        _ ->
+    [] -> #(finish_table_entries(collected), found)
+    [ast.TableHeader(header), ..rest] -> {
+      let key = header_key(header)
+      case key_utils.starts_with(key, target) && key != target, header.kind {
+        True, ast.ArrayOfTablesHeader -> {
+          let #(tables, other) = path.take_array_tables(header, rest)
+          collect_table_entries(other, active_table, target, True, [
+            #(
+              list.drop(key, list.length(target)),
+              public_value(ast.ArrayOfTables(tables)),
+            ),
+            ..collected
+          ])
+        }
+        True, ast.StandardTable ->
+          collect_table_entries(rest, key, target, True, [
+            #(list.drop(key, list.length(target)), StandardTableValue([])),
+            ..collected
+          ])
+        False, _ ->
           collect_table_entries(
             rest,
-            next_active_table,
+            key,
             target,
-            next_found,
+            found || key == target,
             collected,
           )
       }
     }
+    [ast.KeyValue(key: key, value: value, ..), ..rest] -> {
+      let full_key = list.append(active_table, key_to_strings(key))
+      case key_utils.starts_with(full_key, target) && full_key != target {
+        True ->
+          collect_table_entries(rest, active_table, target, True, [
+            #(list.drop(full_key, list.length(target)), public_value(value)),
+            ..collected
+          ])
+        False ->
+          collect_table_entries(rest, active_table, target, found, collected)
+      }
+    }
+    [_, ..rest] ->
+      collect_table_entries(rest, active_table, target, found, collected)
+  }
+}
+
+// Keep a header as a value only if it has no fields, including fields declared
+// before the header. Populated standard tables already have dotted entries.
+fn finish_table_entries(
+  reversed: List(#(List(String), Value)),
+) -> List(#(List(String), Value)) {
+  let entries = list.reverse(reversed)
+  use <- bool.guard(
+    when: !list.any(entries, fn(entry) { entry.1 == StandardTableValue([]) }),
+    return: entries,
+  )
+  let parents =
+    list.fold(entries, set.new(), fn(parents, entry) {
+      add_parent_paths(parents, list.reverse(entry.0))
+    })
+  list.filter(entries, fn(entry) {
+    entry.1 != StandardTableValue([])
+    || !set.contains(parents, list.reverse(entry.0))
+  })
+}
+
+fn add_parent_paths(
+  parents: Set(List(String)),
+  reversed: List(String),
+) -> Set(List(String)) {
+  case reversed {
+    [_, ..parent] if parent != [] -> {
+      use <- bool.guard(when: set.contains(parents, parent), return: parents)
+      add_parent_paths(set.insert(parents, parent), parent)
+    }
+    _ -> parents
   }
 }
 
@@ -2084,11 +2098,12 @@ fn emit_entry(entry: ast.Entry) -> String {
 }
 
 fn emit_header(header: ast.Header) -> String {
-  let ast.Header(key: key, kind: kind, trivia: _) = header
+  let ast.Header(key: key, kind: kind, trivia: trailing) = header
   case kind {
     ast.StandardTable -> "[" <> emit_key(key) <> "]"
     ast.ArrayOfTablesHeader -> "[[" <> emit_key(key) <> "]]"
   }
+  <> emit_trivia(trailing)
 }
 
 fn emit_key(key: ast.Key) -> String {
@@ -2271,6 +2286,28 @@ fn set_value(
   value: ast.Value,
 ) -> Result(Document, EditError) {
   use _ <- result.try(validate_edit_key(key))
+  set_value_at_key(doc, edit_path(key), value)
+}
+
+// Compare decoded names but emit the original segments when inserting a key.
+type EditPath {
+  EditPath(names: List(String), segments: List(ast.KeySegment))
+}
+
+fn edit_path(names: List(String)) -> EditPath {
+  EditPath(names, key_from_strings(names).segments)
+}
+
+fn parsed_edit_path(segments: List(ast.KeySegment)) -> EditPath {
+  EditPath(key_to_strings(ast.Key(segments)), segments)
+}
+
+fn set_value_at_key(
+  doc: Document,
+  target: EditPath,
+  value: ast.Value,
+) -> Result(Document, EditError) {
+  let key = target.names
   let ast.Table(entries: entries, header: header) = doc.root
   use <- bool.guard(
     when: list.any(entries, fn(entry) {
@@ -2288,7 +2325,7 @@ fn set_value(
   use #(updated_entries, found) <- result.try(update_existing_entries(
     entries,
     [],
-    key,
+    target,
     value,
   ))
   use <- bool.guard(
@@ -2303,11 +2340,11 @@ fn set_value(
     return: Error(KeyConflict(key)),
   )
   use #(parent, leaf) <- result.try(result.replace_error(
-    parent_and_leaf(key),
+    parent_and_leaf(target.segments),
     EmptyKeyPath,
   ))
   let appended_entries =
-    insert_appended_entry(updated_entries, key, parent, leaf, value)
+    insert_appended_entry(updated_entries, target.segments, parent, leaf, value)
   Ok(with_root(doc, ast.Table(entries: appended_entries, header: header)))
 }
 
@@ -2320,18 +2357,18 @@ fn update_key_value_entry(
   rest: List(ast.Entry),
   active_table: List(String),
   next_active_table: List(String),
-  target: List(String),
+  target: EditPath,
   value: ast.Value,
 ) -> Result(#(List(ast.Entry), Bool), EditError) {
   let full_key = list.append(active_table, key_to_strings(key))
   use <- bool.guard(
-    when: full_key == target,
+    when: full_key == target.names,
     return: Ok(#([ast.KeyValue(leading, key, value, trailing), ..rest], True)),
   )
   case entry_value {
     ast.InlineTable(inline_entries, source_text) -> {
       use <- bool.lazy_guard(
-        when: !key_utils.starts_with(target, full_key),
+        when: !key_utils.starts_with(target.names, full_key),
         return: fn() {
           use #(updated_rest, found) <- result.try(update_existing_entries(
             rest,
@@ -2355,7 +2392,7 @@ fn update_key_value_entry(
             inline_entries,
             updated_inline_entries,
             source_text,
-            list.drop(target, list.length(full_key)),
+            list.drop(target.names, list.length(full_key)),
           ),
         )
       Ok(#([ast.KeyValue(leading, key, updated_value, trailing), ..rest], True))
@@ -2375,7 +2412,7 @@ fn update_key_value_entry(
 fn update_existing_entries(
   entries: List(ast.Entry),
   active_table: List(String),
-  target: List(String),
+  target: EditPath,
   value: ast.Value,
 ) -> Result(#(List(ast.Entry), Bool), EditError) {
   case entries {
@@ -2422,16 +2459,16 @@ fn update_existing_entries(
 fn update_inline_entries(
   entries: List(ast.InlineTableEntry),
   active_path: List(String),
-  target: List(String),
+  target: EditPath,
   value: ast.Value,
 ) -> Result(List(ast.InlineTableEntry), EditError) {
   case entries {
     [] -> {
-      let relative = list.drop(target, list.length(active_path))
+      let relative = list.drop(target.segments, list.length(active_path))
       Ok([
         ast.InlineTableEntry(
           leading: ast.Trivia(""),
-          key: key_from_strings(relative),
+          key: ast.Key(relative),
           value: value,
           trailing: ast.Trivia(""),
         ),
@@ -2440,15 +2477,15 @@ fn update_inline_entries(
     [entry, ..rest] -> {
       let full_key = list.append(active_path, key_to_strings(entry.key))
       use <- bool.guard(
-        when: full_key == target,
+        when: full_key == target.names,
         return: Ok([ast.InlineTableEntry(..entry, value: value), ..rest]),
       )
       use <- bool.guard(
-        when: key_utils.starts_with(full_key, target),
-        return: Error(KeyConflict(target)),
+        when: key_utils.starts_with(full_key, target.names),
+        return: Error(KeyConflict(target.names)),
       )
       use <- bool.lazy_guard(
-        when: !key_utils.starts_with(target, full_key),
+        when: !key_utils.starts_with(target.names, full_key),
         return: fn() {
           use updated_rest <- result.try(update_inline_entries(
             rest,
@@ -2474,12 +2511,12 @@ fn update_inline_entries(
                 nested_entries,
                 updated,
                 source_text,
-                list.drop(target, list.length(full_key)),
+                list.drop(target.names, list.length(full_key)),
               ),
             )
           Ok([ast.InlineTableEntry(..entry, value: updated_value), ..rest])
         }
-        _ -> Error(KeyConflict(target))
+        _ -> Error(KeyConflict(target.names))
       }
     }
   }
@@ -2492,21 +2529,22 @@ fn update_inline_entries(
 // key is emitted as a dotted key under the nearest enclosing explicit table.
 fn insert_appended_entry(
   entries: List(ast.Entry),
-  key: List(String),
-  parent: List(String),
-  leaf: String,
+  key: List(ast.KeySegment),
+  parent: List(ast.KeySegment),
+  leaf: ast.KeySegment,
   value: ast.Value,
 ) -> List(ast.Entry) {
   let dotted_anchor = case parent {
     [] -> Error(Nil)
-    _ -> dotted_key_context(entries, [], parent)
+    _ -> dotted_key_context(entries, [], key_to_strings(ast.Key(parent)))
   }
   case dotted_anchor {
     Ok(anchor) -> {
-      let relative = list.drop(key, list.length(anchor))
-      append_new_entry(entries, anchor, new_dotted_key_value(relative, value))
+      let #(parent, relative) = list.split(key, list.length(anchor))
+      append_new_entry(entries, parent, new_key_value(relative, value))
     }
-    Error(Nil) -> append_new_entry(entries, parent, new_key_value(leaf, value))
+    Error(Nil) ->
+      append_new_entry(entries, parent, new_key_value([leaf], value))
   }
 }
 
@@ -2546,14 +2584,14 @@ fn dotted_key_context(
 
 fn append_new_entry(
   entries: List(ast.Entry),
-  parent: List(String),
+  parent: List(ast.KeySegment),
   new_entry: ast.Entry,
 ) -> List(ast.Entry) {
   case parent {
     [] -> append_root_entry(entries, new_entry)
     _ -> {
       let #(updated_entries, found) =
-        append_table_entry(entries, parent, new_entry)
+        append_table_entry(entries, key_to_strings(ast.Key(parent)), new_entry)
       case found {
         True -> updated_entries
         False -> list.append(entries, [new_table_header(parent), new_entry])
@@ -2689,33 +2727,24 @@ fn key_path_conflicts(existing: List(String), target: List(String)) -> Bool {
   key_utils.conflicts(existing, target)
 }
 
-fn new_key_value(key: String, value: ast.Value) -> ast.Entry {
+fn new_key_value(path: List(ast.KeySegment), value: ast.Value) -> ast.Entry {
   ast.KeyValue(
     leading: ast.Trivia(""),
-    key: ast.Key([key_segment_from_string(key)]),
+    key: ast.Key(path),
     value: value,
     trailing: ast.Trivia("\n"),
   )
 }
 
-fn new_dotted_key_value(path: List(String), value: ast.Value) -> ast.Entry {
-  ast.KeyValue(
-    leading: ast.Trivia(""),
-    key: key_from_strings(path),
-    value: value,
-    trailing: ast.Trivia("\n"),
-  )
-}
-
-fn new_table_header(key: List(String)) -> ast.Entry {
+fn new_table_header(key: List(ast.KeySegment)) -> ast.Entry {
   ast.TableHeader(ast.Header(
-    key: key_from_strings(key),
+    key: ast.Key(key),
     kind: ast.StandardTable,
     trivia: ast.Trivia(""),
   ))
 }
 
-fn parent_and_leaf(key: List(String)) -> Result(#(List(String), String), Nil) {
+fn parent_and_leaf(key: List(a)) -> Result(#(List(a), a), Nil) {
   case key {
     [] -> Error(Nil)
     [leaf] -> Ok(#([], leaf))
@@ -2911,15 +2940,18 @@ pub fn merge_type_conflicts(
 /// Overlay one document onto another using the default options.
 ///
 /// Values in `over` win and tables merge recursively, so an overlay only needs
-/// the keys it changes. The result keeps the base document's formatting:
+/// the keys it changes. When the result is written:
 ///
-/// - Base keys keep their text and comments. Line endings follow the base.
+/// - Surviving base keys keep their order and comments, including comments on
+///   table headers. Line endings follow the base. Spacing around `=` can change.
 /// - Overridden values are replaced in place using the overlay's lexical form.
-/// - Keys only in the overlay are added to the matching base table together
-///   with the comment lines directly above them and any same-line comment.
+/// - New key/value assignments keep the comment lines directly above them
+///   and any same-line comment. When merging individual fields from an overlay
+///   inline table, comments between those fields are not copied.
 /// - Tables only in the overlay are appended, in overlay order.
 /// - An overlay `[table]` whose base counterpart is an inline table is merged
-///   into the inline table.
+///   into the inline table. Comments on new keys go above the enclosing
+///   assignment so the result remains valid TOML 1.0.
 ///
 /// Merging an empty overlay returns the base document unchanged.
 ///
@@ -2976,9 +3008,9 @@ pub fn merge_all_with(
 ///
 /// Tables (`InlineTableValue` or `StandardTableValue`) merge recursively and
 /// keep the base table's kind. Dotted entry keys are normalized into nested
-/// tables, with inline children inside inline tables so their entries remain
-/// writable with `set_inline_table`. For any other pair of values the overlay
-/// wins.
+/// tables. Inside an inline result, standard tables become inline tables and
+/// arrays of tables become arrays of inline tables so the result can be written
+/// with `set_inline_table`. For any other pair of values the overlay wins.
 pub fn merge_values(base: Value, over: Value) -> Value {
   // `OverlayWins` never reports a conflict, so the fallback is unreachable.
   merge_values_at(base, over, [], merge_options())
@@ -3014,7 +3046,11 @@ fn merge_values_at(
         ),
       )
       let entries = list.map(merged, fn(entry) { #([entry.0], entry.1) })
-      Ok(table(entries))
+      case base {
+        InlineTableValue(_) ->
+          Ok(InlineTableValue(inline_merge_entries(entries)))
+        _ -> Ok(table(entries))
+      }
     }
     Ok(_), Error(Nil) | Error(Nil), Ok(_) ->
       case options.conflicts {
@@ -3029,6 +3065,29 @@ fn merge_values_at(
           Ok(ArrayOfTablesValue(list.append(a, b)))
         _, _, _ -> Ok(over)
       }
+  }
+}
+
+// A standard table can be an overlay-only child or replace a scalar. Neither
+// case passes through the recursive table/table merge.
+fn inline_merge_entries(
+  entries: List(#(List(String), Value)),
+) -> List(#(List(String), Value)) {
+  list.map(entries, fn(entry) { #(entry.0, inline_merge_value(entry.1)) })
+}
+
+fn inline_merge_value(value: Value) -> Value {
+  case value {
+    StandardTableValue(entries) | InlineTableValue(entries) ->
+      InlineTableValue(inline_merge_entries(entries))
+    ArrayOfTablesValue(records) ->
+      ArrayValue(
+        list.map(records, fn(entries) {
+          InlineTableValue(inline_merge_entries(entries))
+        }),
+      )
+    ArrayValue(items) -> ArrayValue(list.map(items, inline_merge_value))
+    _ -> value
   }
 }
 
@@ -3094,7 +3153,7 @@ type MergeState {
   MergeState(
     options: MergeOptions,
     // Table opened by the most recent overlay header.
-    active: List(String),
+    active: List(ast.KeySegment),
     // Comment lines directly above the next overlay entry, newest first.
     comments: List(String),
     // Array-of-tables runs already merged from this overlay.
@@ -3104,31 +3163,77 @@ type MergeState {
 
 type MergeKind {
   MissingKind
-  TableKind
+  TableKind(inline: Bool)
   ArrayKind
   ArrayOfTablesKind
   ScalarKind
 }
 
 fn merge_kind(doc: Document, key: List(String)) -> MergeKind {
-  case get(doc, key) {
-    Error(KeyNotFound(_)) | Error(WrongType(_, _)) ->
-      case
-        list.any(doc.root.entries, fn(entry) {
-          case entry {
-            ast.TableHeader(header) ->
-              key_utils.starts_with(header_key(header), key)
-            _ -> False
-          }
-        })
-      {
-        True -> TableKind
-        False -> MissingKind
+  merge_kind_entries(doc.root.entries, [], key)
+}
+
+// Merge paths name literal keys, never array indexes. A descendant key or
+// header is enough to identify an implicit table without collecting its fields.
+fn merge_kind_entries(
+  entries: List(ast.Entry),
+  active: List(String),
+  target: List(String),
+) -> MergeKind {
+  case entries {
+    [] -> MissingKind
+    [ast.TableHeader(header), ..rest] -> {
+      let key = header_key(header)
+      case key_utils.starts_with(key, target), header.kind {
+        True, ast.ArrayOfTablesHeader if key == target -> ArrayOfTablesKind
+        True, _ -> TableKind(inline: False)
+        False, _ -> merge_kind_entries(rest, key, target)
       }
-    Ok(InlineTableValue(_)) | Ok(StandardTableValue(_)) -> TableKind
-    Ok(ArrayValue(_)) -> ArrayKind
-    Ok(ArrayOfTablesValue(_)) -> ArrayOfTablesKind
-    Ok(_) -> ScalarKind
+    }
+    [ast.KeyValue(key: key, value: value, ..), ..rest] ->
+      case
+        merge_field_kind(
+          list.append(active, key_to_strings(key)),
+          value,
+          target,
+        )
+      {
+        MissingKind -> merge_kind_entries(rest, active, target)
+        kind -> kind
+      }
+    [_, ..rest] -> merge_kind_entries(rest, active, target)
+  }
+}
+
+fn merge_field_kind(
+  key: List(String),
+  value: ast.Value,
+  target: List(String),
+) -> MergeKind {
+  case key == target, key_utils.starts_with(key, target), value {
+    True, _, ast.InlineTable(..) -> TableKind(inline: True)
+    True, _, ast.Array(..) -> ArrayKind
+    True, _, ast.ArrayOfTables(_) -> ArrayOfTablesKind
+    True, _, _ -> ScalarKind
+    False, True, _ -> TableKind(inline: False)
+    False, False, ast.InlineTable(entries, _) -> {
+      use <- bool.guard(
+        when: !key_utils.starts_with(target, key),
+        return: MissingKind,
+      )
+      let relative = list.drop(target, list.length(key))
+      entries
+      |> list.find_map(fn(entry) {
+        case
+          merge_field_kind(key_to_strings(entry.key), entry.value, relative)
+        {
+          MissingKind -> Error(Nil)
+          kind -> Ok(kind)
+        }
+      })
+      |> result.unwrap(MissingKind)
+    }
+    False, False, _ -> MissingKind
   }
 }
 
@@ -3148,7 +3253,7 @@ fn merge_entries(
     [ast.BlankLine, ..rest] ->
       merge_entries(doc, rest, MergeState(..state, comments: []))
     [ast.KeyValue(key: key, value: value, trailing: trailing, ..), ..rest] -> {
-      let path = list.append(state.active, key_to_strings(key))
+      let path = list.append(state.active, key.segments)
       let comments = list.reverse(state.comments)
       use doc <- result.try(merge_key_value(
         doc,
@@ -3182,7 +3287,7 @@ fn merge_entries(
           merge_entries(
             doc,
             rest,
-            MergeState(..state, active: path, comments: []),
+            MergeState(..state, active: header.key.segments, comments: []),
           )
         }
         False, True -> {
@@ -3195,7 +3300,7 @@ fn merge_entries(
           merge_entries(
             doc,
             rest,
-            MergeState(..state, active: path, comments: []),
+            MergeState(..state, active: header.key.segments, comments: []),
           )
         }
         False, False -> {
@@ -3213,10 +3318,12 @@ fn merge_entries(
           merge_entries(
             doc,
             rest,
-            MergeState(..state, active: path, comments: [], replaced: [
-              path,
-              ..state.replaced
-            ]),
+            MergeState(
+              ..state,
+              active: header.key.segments,
+              comments: [],
+              replaced: [path, ..state.replaced],
+            ),
           )
         }
       }
@@ -3258,48 +3365,50 @@ fn finish_table_segment(
 
 fn merge_key_value(
   doc: Document,
-  path: List(String),
+  segments: List(ast.KeySegment),
   value: ast.Value,
   decoration: #(List(String), ast.Trivia),
   options: MergeOptions,
 ) -> Result(Document, MergeError) {
+  let key = parsed_edit_path(segments)
+  let path = key.names
   use doc <- result.try(clear_blocking_prefixes(doc, path, False, options, 1))
   let kind = merge_kind(doc, path)
   case value, kind {
     _, MissingKind -> {
-      use doc <- result.try(merge_set(doc, path, value))
+      use doc <- result.try(merge_set(doc, key, value))
       Ok(decorate_new_entry(doc, path, decoration))
     }
-    ast.InlineTable(entries, source_text: _), TableKind ->
+    ast.InlineTable(entries, source_text: _), TableKind(_) ->
       list.try_fold(entries, doc, fn(doc, entry) {
         merge_key_value(
           doc,
-          list.append(path, key_to_strings(entry.key)),
+          list.append(segments, entry.key.segments),
           entry.value,
           #([], ast.Trivia("")),
           options,
         )
       })
-    ast.InlineTable(..), _ | _, TableKind -> {
+    ast.InlineTable(..), _ | _, TableKind(_) -> {
       use <- bool.guard(
         when: options.conflicts == RejectConflict,
         return: Error(MergeTypeConflict(path)),
       )
-      merge_replace(doc, path, value)
+      merge_replace(doc, key, value, kind)
     }
     ast.Array(items, ..), ArrayKind if options.arrays == AppendArrays ->
-      merge_append_array(doc, path, items)
-    _, _ -> merge_replace(doc, path, value)
+      merge_append_array(doc, key, items)
+    _, _ -> merge_replace(doc, key, value, kind)
   }
 }
 
 fn merge_set(
   doc: Document,
-  path: List(String),
+  path: EditPath,
   value: ast.Value,
 ) -> Result(Document, MergeError) {
-  set_value(doc, path, value)
-  |> result.map_error(MergeEditFailed(path, _))
+  set_value_at_key(doc, path, value)
+  |> result.map_error(MergeEditFailed(path.names, _))
 }
 
 // Replace whatever the base holds at `path`. Values written as key/value pairs
@@ -3307,22 +3416,24 @@ fn merge_set(
 // are removed first so the new value can be inserted.
 fn merge_replace(
   doc: Document,
-  path: List(String),
+  path: EditPath,
   value: ast.Value,
+  kind: MergeKind,
 ) -> Result(Document, MergeError) {
-  let doc = case path.get(doc.root, path) {
-    Ok(ast.ArrayOfTables(_)) | Error(Nil) -> remove_subtree(doc, path)
-    Ok(_) -> doc
+  let doc = case kind {
+    ArrayOfTablesKind | TableKind(inline: False) ->
+      remove_subtree(doc, path.names)
+    _ -> doc
   }
   merge_set(doc, path, value)
 }
 
 fn merge_append_array(
   doc: Document,
-  path: List(String),
+  path: EditPath,
   items: List(ast.ArrayItem),
 ) -> Result(Document, MergeError) {
-  case path.get(doc.root, path) {
+  case path.get(doc.root, path.names) {
     Ok(ast.Array(base_items, source, closing)) -> {
       let multiline = string.contains(source, "\n")
       let indentation = array_indentation(base_items)
@@ -3379,14 +3490,14 @@ fn clear_blocking_prefixes(
   let prefix = list.take(path, length)
   case merge_kind(doc, prefix) {
     MissingKind -> Ok(doc)
-    TableKind ->
+    TableKind(_) ->
       clear_blocking_prefixes(doc, path, for_header, options, length + 1)
-    _ -> {
+    kind -> {
       use <- bool.guard(
         when: options.conflicts == RejectConflict,
         return: Error(MergeTypeConflict(prefix)),
       )
-      clear_for_table(doc, prefix, for_header)
+      clear_for_table(doc, prefix, for_header, kind)
     }
   }
 }
@@ -3397,18 +3508,19 @@ fn clear_for_table(
   doc: Document,
   path: List(String),
   for_header: Bool,
+  kind: MergeKind,
 ) -> Result(Document, MergeError) {
   let empty = ast.InlineTable([], "{}")
-  case path.get(doc.root, path) {
-    Ok(ast.ArrayOfTables(_)) | Error(Nil) -> Ok(remove_subtree(doc, path))
-    Ok(_) if for_header -> {
+  case kind {
+    ArrayOfTablesKind -> Ok(remove_subtree(doc, path))
+    _ if for_header -> {
       let ast.Table(entries: entries, header: header) = doc.root
       case remove_entries(entries, [], path) {
         #(entries, True) -> Ok(with_root(doc, ast.Table(entries, header)))
-        #(_, False) -> merge_set(doc, path, empty)
+        #(_, False) -> merge_set(doc, edit_path(path), empty)
       }
     }
-    Ok(_) -> merge_set(doc, path, empty)
+    _ -> merge_set(doc, edit_path(path), empty)
   }
 }
 
@@ -3420,28 +3532,37 @@ fn merge_table_header(
 ) -> Result(Document, MergeError) {
   let path = header_key(header)
   use doc <- result.try(clear_blocking_prefixes(doc, path, True, options, 1))
-  use doc <- result.try(case merge_kind(doc, path) {
-    MissingKind | TableKind -> Ok(doc)
-    _ ->
-      case options.conflicts {
-        RejectConflict -> Error(MergeTypeConflict(path))
-        OverlayWins -> clear_for_table(doc, path, True)
-      }
-  })
   case merge_kind(doc, path) {
-    MissingKind ->
-      case inside_inline_table(doc, path) {
-        True -> merge_set(doc, path, ast.InlineTable([], "{}"))
-        False ->
-          Ok(append_entries(
-            doc,
-            list.append(list.map(comments, ast.Comment), [
-              ast.TableHeader(ast.Header(..header, trivia: ast.Trivia(""))),
-            ]),
-          ))
-      }
-    _ -> Ok(doc)
+    TableKind(_) -> Ok(doc)
+    MissingKind -> insert_merge_header(doc, header, path, comments)
+    _ if options.conflicts == RejectConflict -> Error(MergeTypeConflict(path))
+    kind -> {
+      use doc <- result.try(clear_for_table(doc, path, True, kind))
+      insert_merge_header(doc, header, path, comments)
+    }
   }
+}
+
+fn insert_merge_header(
+  doc: Document,
+  header: ast.Header,
+  path: List(String),
+  comments: List(String),
+) -> Result(Document, MergeError) {
+  use <- bool.lazy_guard(when: !inside_inline_table(doc, path), return: fn() {
+    Ok(append_entries(
+      doc,
+      list.append(list.map(comments, ast.Comment), [
+        ast.TableHeader(header),
+      ]),
+    ))
+  })
+  use doc <- result.try(merge_set(
+    doc,
+    parsed_edit_path(header.key.segments),
+    ast.InlineTable([], "{}"),
+  ))
+  Ok(decorate_new_entry(doc, path, #(comments, header.trivia)))
 }
 
 fn merge_array_table(
@@ -3461,14 +3582,12 @@ fn merge_array_table(
         False -> Ok(doc)
       }
     ArrayKind -> Ok(remove_subtree(doc, path))
-    TableKind | ScalarKind ->
-      case options.conflicts, merge_kind(doc, path) {
-        RejectConflict, TableKind -> Error(MergeTypeConflict(path))
-        _, _ -> Ok(remove_subtree(doc, path))
-      }
+    TableKind(_) if options.conflicts == RejectConflict ->
+      Error(MergeTypeConflict(path))
+    TableKind(_) | ScalarKind -> Ok(remove_subtree(doc, path))
   })
   use <- bool.guard(
-    when: inside_inline_table(doc, path) || merge_kind(doc, path) == ScalarKind,
+    when: inside_inline_table(doc, path),
     return: Error(MergeEditFailed(path, KeyConflict(path))),
   )
   Ok(append_entries(doc, segment))
@@ -3484,8 +3603,8 @@ fn inside_inline_table_loop(
   length: Int,
 ) -> Bool {
   use <- bool.guard(when: length >= list.length(path), return: False)
-  case path.get(doc.root, list.take(path, length)) {
-    Ok(ast.InlineTable(..)) -> True
+  case merge_kind(doc, list.take(path, length)) {
+    TableKind(inline: True) -> True
     _ -> inside_inline_table_loop(doc, path, length + 1)
   }
 }
@@ -3641,73 +3760,71 @@ fn rewrite_pruned_inline_table(
 }
 
 // Attach the overlay's comments to a key/value pair the merge just inserted.
-// Keys inserted inside inline tables have no entry of their own and are left
-// as they are.
+// Put comments for inline children above their enclosing assignment, which
+// also works in TOML 1.0.
 fn decorate_new_entry(
   doc: Document,
   path: List(String),
   decoration: #(List(String), ast.Trivia),
 ) -> Document {
   let #(comments, ast.Trivia(trailing)) = decoration
-  let keep_trailing = string.contains(trailing, "#")
-  use <- bool.guard(when: comments == [] && !keep_trailing, return: doc)
-  let ast.Table(entries: entries, header: header) = doc.root
-  case decorate_entries(entries, [], path, comments, trailing, keep_trailing) {
-    #(entries, True) -> with_root(doc, ast.Table(entries, header))
-    #(_, False) -> doc
+  let trailing = case string.contains(trailing, "#") {
+    True -> Some(trailing)
+    False -> None
   }
+  use <- bool.guard(when: comments == [] && trailing == None, return: doc)
+  let entries =
+    decorate_entries(
+      doc.root.entries,
+      [],
+      path,
+      list.map(comments, ast.Comment),
+      trailing,
+    )
+  with_root(doc, ast.Table(..doc.root, entries: entries))
 }
 
 fn decorate_entries(
   entries: List(ast.Entry),
   active_table: List(String),
   target: List(String),
-  comments: List(String),
-  trailing: String,
-  keep_trailing: Bool,
-) -> #(List(ast.Entry), Bool) {
+  comments: List(ast.Entry),
+  trailing: Option(String),
+) -> List(ast.Entry) {
   case entries {
-    [] -> #([], False)
-    [ast.KeyValue(key: key, ..) as entry, ..rest] ->
-      case list.append(active_table, key_to_strings(key)) == target {
-        True -> {
-          let entry = case keep_trailing {
-            True -> ast.KeyValue(..entry, trailing: ast.Trivia(trailing))
-            False -> entry
-          }
-          #(
-            list.flatten([list.map(comments, ast.Comment), [entry], rest]),
-            True,
-          )
-        }
-        False -> {
-          let #(rest, found) =
-            decorate_entries(
-              rest,
-              active_table,
-              target,
-              comments,
-              trailing,
-              keep_trailing,
-            )
-          #([entry, ..rest], found)
-        }
+    [] -> []
+    [ast.KeyValue(key: key, value: value, ..) as entry, ..rest] -> {
+      let full_key = list.append(active_table, key_to_strings(key))
+      case
+        full_key == target,
+        key_utils.starts_with(target, full_key),
+        value,
+        trailing
+      {
+        True, _, _, Some(text) ->
+          list.append(comments, [
+            ast.KeyValue(..entry, trailing: ast.Trivia(text)),
+            ..rest
+          ])
+        False, True, ast.InlineTable(..), Some(text) ->
+          list.append(comments, [ast.Comment(string.trim(text)), entry, ..rest])
+        True, _, _, None | False, True, ast.InlineTable(..), None ->
+          list.append(comments, [entry, ..rest])
+        _, _, _, _ -> [
+          entry,
+          ..decorate_entries(rest, active_table, target, comments, trailing)
+        ]
       }
+    }
     [entry, ..rest] -> {
       let active_table = case entry {
         ast.TableHeader(header) -> header_key(header)
         _ -> active_table
       }
-      let #(rest, found) =
-        decorate_entries(
-          rest,
-          active_table,
-          target,
-          comments,
-          trailing,
-          keep_trailing,
-        )
-      #([entry, ..rest], found)
+      [
+        entry,
+        ..decorate_entries(rest, active_table, target, comments, trailing)
+      ]
     }
   }
 }

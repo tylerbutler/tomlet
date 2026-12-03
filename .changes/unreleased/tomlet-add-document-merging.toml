@@ -5,8 +5,8 @@ Add document and value merging for layered configuration.
 
   Use `merge` or `merge_all` to combine configuration documents, or `merge_values` \
 to combine plain values. Overlay values win and tables merge recursively. \
-Document merges keep the base document's formatting.
+Document merges keep base key order, line endings, and comments on surviving entries.
 
   Use `merge_with`, `merge_all_with`, or `merge_values_with` with `MergeOptions` \
-to append arrays instead of replacing them, or reject table/non-table conflicts.
+to append arrays of the same form instead of replacing them, or reject table/non-table conflicts.
 """
