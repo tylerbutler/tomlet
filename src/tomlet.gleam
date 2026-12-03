@@ -3112,7 +3112,19 @@ type MergeKind {
 
 fn merge_kind(doc: Document, key: List(String)) -> MergeKind {
   case get(doc, key) {
-    Error(KeyNotFound(_)) | Error(WrongType(_, _)) -> MissingKind
+    Error(KeyNotFound(_)) | Error(WrongType(_, _)) ->
+      case
+        list.any(doc.root.entries, fn(entry) {
+          case entry {
+            ast.TableHeader(header) ->
+              key_utils.starts_with(header_key(header), key)
+            _ -> False
+          }
+        })
+      {
+        True -> TableKind
+        False -> MissingKind
+      }
     Ok(InlineTableValue(_)) | Ok(StandardTableValue(_)) -> TableKind
     Ok(ArrayValue(_)) -> ArrayKind
     Ok(ArrayOfTablesValue(_)) -> ArrayOfTablesKind

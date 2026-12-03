@@ -1,3 +1,4 @@
+import gleam/bool
 import gleam/dict.{type Dict}
 import gleam/int
 import gleam/list
@@ -8,6 +9,7 @@ import tomlet
 
 type TableStyle {
   Headers
+  ImplicitHeaders
   Dotted
   Inline
 }
@@ -80,6 +82,7 @@ fn style_generator() -> qcheck.Generator(TableStyle) {
   qcheck.from_generators(qcheck.return(Headers), [
     qcheck.return(Dotted),
     qcheck.return(Inline),
+    qcheck.return(ImplicitHeaders),
   ])
 }
 
@@ -146,15 +149,31 @@ fn dotted_entries(
   })
 }
 
-fn render_section(table: Dict(String, tom.Toml), path: List(String)) -> String {
-  let header = case path {
-    [] -> ""
-    _ -> "[" <> key_text(path) <> "]\n"
+fn render_section(
+  table: Dict(String, tom.Toml),
+  path: List(String),
+  implicit: Bool,
+) -> String {
+  let only_children =
+    dict.size(table) > 0
+    && list.all(dict.values(table), fn(value) {
+      case value {
+        tom.Table(_) | tom.ArrayOfTables(_) -> True
+        _ -> False
+      }
+    })
+  let header = case path, implicit && only_children {
+    [], _ | _, True -> ""
+    _, False -> "[" <> key_text(path) <> "]\n"
   }
-  header <> render_body(table, path)
+  header <> render_body(table, path, implicit)
 }
 
-fn render_body(table: Dict(String, tom.Toml), path: List(String)) -> String {
+fn render_body(
+  table: Dict(String, tom.Toml),
+  path: List(String),
+  implicit: Bool,
+) -> String {
   let fields =
     entries(table)
     |> list.filter_map(fn(entry) {
@@ -170,13 +189,16 @@ fn render_body(table: Dict(String, tom.Toml), path: List(String)) -> String {
     |> list.filter_map(fn(entry) {
       case entry.1 {
         tom.Table(children) ->
-          Ok(render_section(children, list.append(path, [entry.0])))
+          Ok(render_section(children, list.append(path, [entry.0]), implicit))
         tom.ArrayOfTables(records) -> {
           let path = list.append(path, [entry.0])
           Ok(
             records
             |> list.map(fn(record) {
-              "[[" <> key_text(path) <> "]]\n" <> render_body(record, path)
+              "[["
+              <> key_text(path)
+              <> "]]\n"
+              <> render_body(record, path, implicit)
             })
             |> string.concat,
           )
@@ -193,7 +215,8 @@ fn render(value: tom.Toml, style: TableStyle, crlf: Bool) -> String {
   let text =
     "# generated\n"
     <> case style {
-      Headers -> render_section(table, [])
+      Headers -> render_section(table, [], False)
+      ImplicitHeaders -> render_section(table, [], True)
       Dotted ->
         dotted_entries(table, [])
         |> list.map(fn(entry) {
@@ -230,7 +253,7 @@ fn normalize(value: tom.Toml) -> tom.Toml {
 
 fn parsed_model(source: String) -> tom.Toml {
   let assert Ok(_) = tomlet.parse(source)
-  // tom rejects parent headers after their children. Parse sections separately;
+  // tom rejects parent headers after their children. Order parents first;
   // this generated subset has no multiline literals or arrays of tables.
   let #(sections, last) =
     source
@@ -242,11 +265,28 @@ fn parsed_model(source: String) -> tom.Toml {
         False -> #(acc.0, acc.1 <> line <> "\n")
       }
     })
-  list.reverse([last, ..sections])
-  |> list.fold(tom.Table(dict.new()), fn(model, section) {
-    let assert Ok(table) = tom.parse(section)
-    reference_merge(model, normalize(tom.Table(table)), tomlet.ReplaceArrays)
-  })
+  let ordered =
+    [last, ..sections]
+    |> list.sort(fn(left, right) {
+      int.compare(section_header_depth(left), section_header_depth(right))
+    })
+    |> string.concat
+  let assert Ok(table) = tom.parse(ordered)
+  normalize(tom.Table(table))
+}
+
+fn section_header_depth(section: String) -> Int {
+  use <- bool.guard(when: !string.starts_with(section, "["), return: 0)
+  let assert [header, ..] = string.split(section, "\n")
+  let assert Ok(table) = tom.parse(header <> "\n")
+  table_depth(table)
+}
+
+fn table_depth(table: Dict(String, tom.Toml)) -> Int {
+  case dict.values(table) {
+    [tom.Table(child)] -> 1 + table_depth(child)
+    _ -> 0
+  }
 }
 
 fn parsed_record_model(source: String) -> tom.Toml {
@@ -409,7 +449,7 @@ pub fn layered_merges_remain_editable_test() -> Nil {
     False -> tomlet.ReplaceArrays
   }
   let docs =
-    [#(base, Headers), #(middle, Dotted), #(over, Inline)]
+    [#(base, ImplicitHeaders), #(middle, Dotted), #(over, Inline)]
     |> list.map(fn(layer) {
       let assert Ok(doc) = tomlet.parse(render(layer.0, layer.1, True))
       doc
@@ -452,8 +492,8 @@ pub fn array_table_merges_preserve_nested_records_test() -> Nil {
   list.each([#(base, over), #(inline, over), #(base, inline)], fn(pair) {
     let base_model = document(pair.0)
     let over_model = document(pair.1)
-    let base_source = render(base_model, Headers, True)
-    let over_source = render(over_model, Headers, False)
+    let base_source = render(base_model, ImplicitHeaders, True)
+    let over_source = render(over_model, ImplicitHeaders, False)
     assert parsed_record_model(base_source) == base_model
     assert parsed_record_model(over_source) == over_model
     let assert Ok(base_doc) = tomlet.parse(base_source)
@@ -466,6 +506,66 @@ pub fn array_table_merges_preserve_nested_records_test() -> Nil {
         assert parsed_record_model(source)
           == reference_merge(base_model, over_model, arrays)
       })
+    })
+  })
+}
+
+pub fn implicit_parent_merges_match_reference_test() -> Nil {
+  let overlay =
+    qcheck.from_generators(scalar_generator(), [
+      table_generator(2),
+      qcheck.generic_list(array_record_generator(), qcheck.bounded_int(1, 2))
+        |> qcheck.map(tom.ArrayOfTables),
+    ])
+  let generator =
+    qcheck.tuple4(table_generator(2), overlay, qcheck.bool(), qcheck.bool())
+  use #(child, over, nested, crlf) <- qcheck.run(config(), generator)
+  let wrap = fn(value) {
+    let value = case nested {
+      True -> tom.Table(dict.from_list([#("parent", value)]))
+      False -> value
+    }
+    tom.Table(dict.from_list([#("a", value)]))
+  }
+  let base =
+    wrap(
+      tom.Table(
+        dict.from_list([
+          #("empty", tom.Table(dict.new())),
+          #("child", child),
+        ]),
+      ),
+    )
+  let over_model = wrap(over)
+  let base_source = render(base, ImplicitHeaders, crlf)
+  let over_source = case over {
+    tom.ArrayOfTables(_) -> render(over_model, ImplicitHeaders, !crlf)
+    _ -> render(over_model, Inline, !crlf)
+  }
+  assert parsed_record_model(base_source) == base
+  assert parsed_record_model(over_source) == over_model
+  let read_output = case over {
+    tom.Table(_) -> parsed_model
+    _ -> parsed_record_model
+  }
+  let assert Ok(base_doc) = tomlet.parse(base_source)
+  let assert Ok(over_doc) = tomlet.parse(over_source)
+  let conflicts = conflict_paths(base, over_model, [])
+  list.each([tomlet.ReplaceArrays, tomlet.AppendArrays], fn(arrays) {
+    list.each([tomlet.OverlayWins, tomlet.RejectConflict], fn(strategy) {
+      let result =
+        tomlet.merge_with(base_doc, over_doc, options(arrays, strategy))
+      case strategy == tomlet.RejectConflict && conflicts != [] {
+        True -> {
+          let assert Error(tomlet.MergeTypeConflict(path)) = result
+          assert list.contains(conflicts, path)
+        }
+        False -> {
+          let assert Ok(doc) = result
+          assert read_output(tomlet.to_string(doc))
+            == reference_merge(base, over_model, arrays)
+        }
+      }
     })
   })
 }

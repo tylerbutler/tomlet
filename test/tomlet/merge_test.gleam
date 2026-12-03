@@ -333,6 +333,52 @@ pub fn merge_scalar_replaces_inline_table_test() -> Nil {
   Nil
 }
 
+pub fn merge_replaces_implicit_parent_test() -> Nil {
+  list.each(
+    [
+      #("[a.b]\n", "a = 3\n"),
+      #("[a.b.c]\n", "a = 3\n"),
+      #("[a.b.c]\n", "[a]\nb = 3\n"),
+      #("[a.b]\n", "[[a]]\nx = 3\n"),
+      #("[a.b.c]\n", "[[a.b]]\nx = 3\n"),
+      #("[[a.b]]\nx = 1\n", "a = 3\n"),
+    ],
+    fn(example) {
+      list.each([tomlet.ReplaceArrays, tomlet.AppendArrays], fn(arrays) {
+        let options = tomlet.merge_options() |> tomlet.merge_arrays(arrays)
+        let assert Ok(output) = merged_with(example.0, example.1, options)
+        let assert Ok(actual) = tom.parse(output)
+        let assert Ok(expected) = tom.parse(example.1)
+        assert actual == expected
+      })
+    },
+  )
+}
+
+pub fn merge_rejects_replacing_implicit_parent_test() -> Nil {
+  list.each(
+    [
+      #("[a.b]\n", "a = 3\n", ["a"]),
+      #("[a.b.c]\n", "[a]\nb = 3\n", ["a", "b"]),
+      #("[a.b]\n", "[[a]]\nx = 3\n", ["a"]),
+      #("[[a.b]]\nx = 1\n", "a = 3\n", ["a"]),
+    ],
+    fn(example) {
+      let assert Error(tomlet.MergeTypeConflict(path)) =
+        merged_with(example.0, example.1, rejecting())
+      assert path == example.2
+    },
+  )
+}
+
+pub fn merge_inline_table_preserves_implicit_children_test() -> Nil {
+  list.each([tomlet.merge_options(), rejecting()], fn(options) {
+    let assert Ok(output) = merged_with("[a.b.c]\n", "a = { x = 3 }\n", options)
+    assert tomlet.to_dynamic(parse(output))
+      == tomlet.to_dynamic(parse("[a]\nx = 3\n[a.b.c]\n"))
+  })
+}
+
 pub fn merge_table_replaces_array_of_tables_test() -> Nil {
   let out = merged("[[sun]]\ntemp = \"hot\"\n", "[sun]\ntemp = \"cool\"\n")
   assert_valid(out)

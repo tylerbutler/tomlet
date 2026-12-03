@@ -92,12 +92,17 @@ generate bounded trees in header, dotted-key, and inline-table forms. They run
 `config()` for more local exploration, and turn shrunk failures into regression
 tests. Generated arrays can contain nested arrays and inline tables.
 Array-of-tables records include child tables and nested arrays of tables.
+Header forms can omit parent headers, including multiple levels above empty
+child tables. A dedicated property checks these implicit parents against scalar,
+table, and array-of-tables overlays under both array and conflict strategies.
 
 The properties compare merges with an independent tree model and use `tom` to
 read the generated TOML 1.0 subset. Without array-of-tables headers, sections are
-parsed separately because `tom` rejects some valid parent-after-child header
-orders. Array-of-tables properties parse whole documents to preserve record
-scope. Both checks normalize CRLF before parsing with `tom`. The generators
+ordered with parent headers first because `tom` rejects some valid
+parent-after-child header orders. The reordered document is parsed as a whole
+so conflicting declarations are still rejected. Array-of-tables properties
+parse whole documents without reordering to preserve record scope.
+Both checks normalize CRLF before parsing with `tom`. The generators
 exclude multiline literals; TOML 1.1 trivia and escaped keys have separate
 example tests.
 
