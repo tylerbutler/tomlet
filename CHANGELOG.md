@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v1.6.0 - 2026-12-03
+
+### Added
+
+- Add document and value merging for layered configuration.
+
+  Use `merge` or `merge_all` to combine configuration documents, or `merge_values` to combine plain values. Overlay values win and tables merge recursively. Document merges keep base key order, line endings, and comments on surviving entries.
+
+  Use `merge_with`, `merge_all_with`, or `merge_values_with` with `MergeOptions` to append arrays of the same form instead of replacing them, or reject table/non-table conflicts.
+
+### Fixed
+
+- Keep comments above the next table attached to its header.
+
+  The `set_*` helpers insert new keys after the table's last key, before the blank lines and comments that precede the next table header. Edits also keep same-line comments on surviving table and array-of-tables headers.
+- Preserve nested arrays of tables and empty child tables when reading their parent with `get`. Indexed reads now include the subtables that belong to each record.
+
 ## v1.5.0 - 2026-11-07
 
 ### Added
