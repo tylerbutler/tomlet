@@ -3,8 +3,8 @@
 //// Wraps the `william` TOML lexer and annotates every token with the byte
 //// offset at which it begins, so the parser can report byte-accurate errors.
 
+import gleam/bit_array
 import gleam/list
-import gleam/string
 import william.{type Token}
 
 pub type Spanned {
@@ -25,7 +25,10 @@ fn annotate(
   case tokens {
     [] -> list.reverse(acc)
     [token, ..rest] -> {
-      let width = string.byte_size(william.to_source([token]))
+      let width =
+        william.to_source([token])
+        |> bit_array.from_string
+        |> bit_array.byte_size
       annotate(rest, offset + width, [
         Spanned(token: token, offset: offset),
         ..acc
