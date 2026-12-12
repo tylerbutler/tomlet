@@ -1,5 +1,5 @@
+import gleam/bit_array
 import gleam/list
-import gleam/string
 import gleeunit
 import tomlet
 import tomlet/ast
@@ -131,7 +131,7 @@ pub fn array_error_offset_counts_comment_bytes_test() {
   assert tomlet.parse(prefix <> "@]\n")
     == Error(tomlet.InvalidSyntax(
       tomlet.ExpectedValue,
-      string.byte_size(prefix),
+      bit_array.byte_size(<<prefix:utf8>>),
     ))
 }
 

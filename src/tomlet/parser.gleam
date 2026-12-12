@@ -3,6 +3,7 @@
 //// This module may change without notice. Use the top-level `tomlet` module
 //// for supported parsing, reading, editing, and writing APIs.
 
+import gleam/bit_array
 import gleam/bool
 import gleam/float
 import gleam/int
@@ -535,7 +536,7 @@ fn first_disallowed_control_offset_loop(
         False ->
           first_disallowed_control_offset_loop(
             rest,
-            offset + string.byte_size(char),
+            offset + bit_array.byte_size(<<char:utf8>>),
           )
       }
   }
@@ -1022,7 +1023,7 @@ fn split_top_level_commas_loop(
         depth,
         StripNormal,
         "",
-        current_start + string.byte_size(current) + 1,
+        current_start + bit_array.byte_size(<<current:utf8>>) + 1,
         [#(current, current_start), ..parts],
       )
     StripNormal, ["[", ..rest] ->
@@ -1078,7 +1079,8 @@ fn split_top_level_commas_loop(
 }
 
 fn trim_start_byte_offset(text: String) -> Int {
-  string.byte_size(text) - string.byte_size(string.trim_start(text))
+  bit_array.byte_size(<<text:utf8>>)
+  - bit_array.byte_size(bit_array.from_string(string.trim_start(text)))
 }
 
 fn parse_array_value(
@@ -1123,18 +1125,20 @@ fn parse_array_items(
       let suffix = string.concat(suffix_chars)
       use value <- result.try(parse_value(
         value_text,
-        body_offset + part_offset + string.byte_size(leading),
+        body_offset + part_offset + bit_array.byte_size(<<leading:utf8>>),
         version,
       ))
       let #(trailing, next_parts) = case rest {
         [] -> {
           let #(inline, closing) = split_array_inline_comment(suffix)
-          #(inline, [#(closing, part_offset + string.byte_size(part))])
+          #(inline, [
+            #(closing, part_offset + bit_array.byte_size(<<part:utf8>>)),
+          ])
         }
         [#(next, next_offset), ..tail] -> {
           let #(inline, remaining) = split_array_inline_comment(next)
           #(string.trim_end(suffix) <> inline, [
-            #(remaining, next_offset + string.byte_size(inline)),
+            #(remaining, next_offset + bit_array.byte_size(<<inline:utf8>>)),
             ..tail
           ])
         }
@@ -1294,7 +1298,8 @@ fn parse_inline_entries(
     [] -> Ok([])
     [#(part, part_offset), ..rest] -> {
       let #(leading, part) = take_array_trivia(string.to_graphemes(part), "")
-      let entry_offset = body_offset + part_offset + string.byte_size(leading)
+      let entry_offset =
+        body_offset + part_offset + bit_array.byte_size(<<leading:utf8>>)
       // A whitespace-only segment is normally invalid. In TOML 1.1 a single
       // trailing comma before `}` produces an empty final segment, which is
       // permitted; in 1.0 it remains an error.
@@ -1325,9 +1330,9 @@ fn parse_inline_entries(
           use value <- result.try(parse_value(
             string.slice(value_text, 0, value_end),
             entry_offset
-              + string.byte_size(raw_key)
+              + bit_array.byte_size(<<raw_key:utf8>>)
               + 1
-              + string.byte_size(value_leading),
+              + bit_array.byte_size(<<value_leading:utf8>>),
             version,
           ))
           use entries <- result.try(parse_inline_entries(

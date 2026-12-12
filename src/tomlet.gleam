@@ -399,7 +399,8 @@ pub fn parse_value(input: String) -> Result(Value, ParseError) {
         Ok(value) -> Ok(value)
         Error(_) -> Error(InvalidSyntax(InvalidToml, 0))
       }
-    Error(error) -> Error(parse_value_error(error, string.byte_size(prefix)))
+    Error(error) ->
+      Error(parse_value_error(error, bit_array.byte_size(<<prefix:utf8>>)))
   }
 }
 
@@ -551,7 +552,7 @@ fn line_column_next(
         10 -> line_column_loop(rest, target, current + 1, line + 1, 1)
         13 -> line_column_loop(rest, target, current + 1, line + 1, 1)
         _ -> {
-          let width = string.byte_size(string.from_utf_codepoints([codepoint]))
+          let width = bit_array.byte_size(<<codepoint:utf8_codepoint>>)
           line_column_loop(rest, target, current + width, line, column + 1)
         }
       }
@@ -684,7 +685,7 @@ fn normalized_offset_to_original_next(
   case codepoints {
     [] -> original
     [codepoint, ..rest] -> {
-      let width = string.byte_size(string.from_utf_codepoints([codepoint]))
+      let width = bit_array.byte_size(<<codepoint:utf8_codepoint>>)
       normalized_offset_to_original_loop(
         rest,
         target,
