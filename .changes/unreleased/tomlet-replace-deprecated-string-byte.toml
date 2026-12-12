@@ -1,3 +1,0 @@
-package = "tomlet"
-kind = "Fixed"
-body = "Replace deprecated `string.byte_size` calls to remove Tomlet build warnings while preserving UTF-8 byte offsets on Erlang and JavaScript."
